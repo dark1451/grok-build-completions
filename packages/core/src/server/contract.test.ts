@@ -85,6 +85,50 @@ describe("HTTP contract", () => {
     }
   });
 
+  it("returns plain text when no tools are requested", async () => {
+    const port = 48_100 + Math.floor(Math.random() * 100);
+    const { profile, store, token } = tempProfile(port);
+    const adapter = new MockSdkAdapter([{ id: "grok-4.7" }], () => "OK");
+    const handle = await createHttpServer({ profile, adapter, tokenStore: store });
+    try {
+      const res = await fetch("http://127.0.0.1:" + port + "/v1/chat/completions", {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer " + token,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          model: "grok-4.7",
+          messages: [{ role: "user", content: "Say OK" }],
+        }),
+      });
+      expect(res.status).toBe(200);
+      const json = (await res.json()) as {
+        choices: Array<{ message: { content?: string } }>;
+      };
+      expect(json.choices[0]?.message.content).toBe("OK");
+
+      const streamed = await fetch("http://127.0.0.1:" + port + "/v1/chat/completions", {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer " + token,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          model: "grok-4.7",
+          stream: true,
+          messages: [{ role: "user", content: "Say OK" }],
+        }),
+      });
+      expect(streamed.status).toBe(200);
+      const sse = await streamed.text();
+      expect(sse).toContain('"content":"OK"');
+      expect(sse.trimEnd().endsWith("data: [DONE]")).toBe(true);
+    } finally {
+      await handle.close();
+    }
+  });
+
   it("returns one desktop tool_call", async () => {
     const port = 48_000 + Math.floor(Math.random() * 100);
     const { profile, store, token } = tempProfile(port);

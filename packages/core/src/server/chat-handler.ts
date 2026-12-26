@@ -96,6 +96,16 @@ export class ChatHandler {
       });
       rawText = result.text;
       const parsed = parseModelOutput(rawText, tools);
+      // Without tools the model is not asked for the JSON envelope, so plain text is the answer.
+      if (tools.length === 0 && "error" in parsed && rawText.trim()) {
+        this.log.info("chat completion", {
+          requestId: options.requestId,
+          model: modelId,
+          durationMs: Date.now() - started,
+          kind: "text",
+        });
+        return buildCompletion(modelId, rawText.trim(), null, "stop");
+      }
       if ("error" in parsed) {
         lastError = parsed.error;
         attempt++;
