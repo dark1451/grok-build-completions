@@ -8,8 +8,8 @@
     "node": ">=24.11.0"
   },
   "bin": {
-    "grok-build-completions": "./dist/cli.js",
-    "gbc": "./dist/cli.js"
+    "grok-build-completions": "dist/cli.js",
+    "gbc": "dist/cli.js"
   },
   "files": [
     "dist",

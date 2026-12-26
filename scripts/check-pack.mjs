@@ -48,6 +48,18 @@ if (!manifest.bin?.gbc || !manifest.bin?.["grok-build-completions"]) {
   console.error("bin.gbc / bin.grok-build-completions가 없습니다");
   process.exit(1);
 }
+// npm publish는 ./로 시작하는 bin 경로를 invalid로 보고 제거합니다. 대상 파일도 패키지에 있어야 합니다.
+for (const [binName, binTarget] of Object.entries(manifest.bin)) {
+  const target = String(binTarget);
+  if (target.startsWith("./") || target.startsWith("/") || target.split("/").includes("..")) {
+    console.error(`bin.${binName} 경로가 npm publish에서 제거됩니다:`, target);
+    process.exit(1);
+  }
+  if (!files.includes(target)) {
+    console.error(`bin.${binName} 대상 파일이 패키지에 없습니다:`, target);
+    process.exit(1);
+  }
+}
 if (manifest.dependencies?.["@cursor/sdk"] !== "1.7.0") {
   console.error(
     "@cursor/sdk가 1.7.0으로 고정되어 있지 않습니다:",

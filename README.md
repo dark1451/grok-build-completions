@@ -122,7 +122,7 @@ pnpm pack:smoke   # tarball 글로벌 설치 후 gbc --help / --version
 
 버전은 **`apps/cli/package.json`의 `version`** 만 올립니다. main에 머지되면 CI가 통과한 뒤 [`.github/workflows/publish-npm.yml`](.github/workflows/publish-npm.yml)이 실행되며, **해당 버전이 npm에 아직 없을 때만** 게시합니다. 버전을 올리지 않은 머지는 npm에 영향이 없습니다.
 
-1. `apps/cli/package.json`에서 semver 버ump (현재 0.x)
+1. `apps/cli/package.json`에서 semver 버전을 올립니다 (현재 0.x)
 2. PR 머지 → `main` push → **CI** (lint, typecheck, Windows/macOS 테스트, build, pack 검사) 성공
 3. **Publish npm** 워크플로가 같은 커밋에 대해 pack 스모크(`pack:smoke`) 후 `npm-publish` 환경 승인을 거쳐 게시
 4. 성공 시 `v<version>` 태그와 GitHub Release 생성
@@ -155,7 +155,7 @@ npm은 **아직 한 번도 게시되지 않은 패키지 이름에 Trusted Publi
 
 이후: 버전 bump → main 머지 → CI 녹색 → **Publish npm** → `npm-publish` 승인 → OIDC 게시 + `v<version>` 태그·Release.
 
-수동 재실행: Actions → **Publish npm** → **Run workflow**. 해당 커밋에 성공한 CI가 필요합니다.
+수동 재실행: Actions → **Publish npm** → **Run workflow**에서 **main** 브랜치를 선택합니다. main 이외의 브랜치에서는 실행되지 않으며, 해당 커밋에 성공한 CI가 필요합니다.
 
 ## 라이선스
 
