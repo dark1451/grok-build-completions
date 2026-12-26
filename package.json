@@ -1,0 +1,25 @@
+{
+  "name": "grok-build-completions-workspace",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@12.30.1",
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "pnpm": {
+    "onlyBuiltDependencies": [
+      "esbuild"
+    ]
+  },
+  "devDependencies": {
+    "@biomejs/biome": "2.6.11"
+  },
+  "scripts": {
+    "lint": "biome ci .",
+    "format": "biome format --write .",
+    "typecheck": "pnpm --filter @gbc/core run typecheck && pnpm --filter @gbc/core run build && pnpm --filter grok-build-completions run typecheck",
+    "test": "pnpm -r --if-present run test",
+    "build": "pnpm --filter @gbc/core run build && pnpm --filter grok-build-completions run build",
+    "pack:check": "node scripts/check-pack.mjs"
+  }
+}

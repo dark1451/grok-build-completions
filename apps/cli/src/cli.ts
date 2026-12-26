@@ -1,0 +1,186 @@
+import { createRequire } from "node:module";
+import {
+  assertPortAvailable,
+  CursorSdkAdapter,
+  createHttpServer,
+  createProfileContext,
+  listModelsForCli,
+  prepareStart,
+  removeLock,
+  runCheck,
+  StartError,
+  type StartOverrides,
+  type TokenExpiryOption,
+  writeLock,
+} from "@gbc/core";
+import { Command } from "commander";
+
+const require = createRequire(import.meta.url);
+const pkg = require("../package.json") as { version: string };
+
+const adapter = new CursorSdkAdapter();
+
+async function main(): Promise<void> {
+  const program = new Command();
+  program
+    .name("gbc")
+    .description("Grok Build OpenAI-compatible completions proxy")
+    .version(pkg.version);
+
+  program
+    .command("start")
+    .description("Run the HTTP server in the foreground")
+    .option("--host <address>")
+    .option("--port <port>")
+    .option("--model <model>")
+    .option("--log-level <level>")
+    .option("--config <path>")
+    .action(async (opts) => {
+      const overrides: StartOverrides = {
+        host: opts.host,
+        port: opts.port ? Number(opts.port) : undefined,
+        model: opts.model,
+        logLevel: opts.logLevel,
+        configPath: opts.config,
+      };
+      try {
+        const prep = prepareStart(overrides);
+        for (const w of prep.warnings) {
+          console.warn(w);
+        }
+        await assertPortAvailable(prep.profile.host, prep.profile.port);
+        const server = await createHttpServer({
+          profile: prep.profile,
+          adapter,
+          tokenStore: prep.tokenStore,
+        });
+        writeLock(prep.profile.dataDir, prep.profile.name, prep.profile.port);
+        console.log(
+          `gbc listening on http://${prep.profile.host}:${server.port}/v1 (profile ${prep.profile.name})`,
+        );
+
+        const shutdown = async () => {
+          prep.tokenStore.flushAllLastUsed();
+          await server.close();
+          removeLock(prep.profile.dataDir, prep.profile.name);
+          process.exit(0);
+        };
+        process.on("SIGINT", shutdown);
+        process.on("SIGTERM", shutdown);
+        if (process.platform === "win32") {
+          process.on("SIGBREAK", shutdown);
+        }
+      } catch (e) {
+        if (e instanceof StartError) {
+          console.error(e.message);
+          process.exit(1);
+        }
+        throw e;
+      }
+    });
+
+  program
+    .command("check")
+    .description("Verify API key, SDK, port, and access tokens")
+    .option("--config <path>")
+    .action(async (opts) => {
+      const result = await runCheck({ configPath: opts.config }, adapter);
+      for (const item of result.items) {
+        console.log(`${item.ok ? "ok" : "FAIL"}  ${item.name}: ${item.detail}`);
+      }
+      process.exit(result.ok ? 0 : 1);
+    });
+
+  program
+    .command("models")
+    .description("List models available to your API key")
+    .option("--config <path>")
+    .action(async (opts) => {
+      try {
+        const ids = await listModelsForCli(adapter, { configPath: opts.config });
+        for (const id of ids) {
+          console.log(id);
+        }
+      } catch (e) {
+        console.error(e instanceof Error ? e.message : e);
+        process.exit(1);
+      }
+    });
+
+  const token = program.command("token").description("Manage access tokens");
+
+  token
+    .command("create")
+    .description("Create an access token (shown once)")
+    .option("--label <name>")
+    .option("--expires <when>", "3m|6m|12m|never", "12m")
+    .option("--config <path>")
+    .action((opts) => {
+      const { profile, tokenStore } = createProfileContext({ configPath: opts.config });
+      const expiry = opts.expires as TokenExpiryOption;
+      const { plain, record } = tokenStore.create(profile.name, opts.label ?? null, expiry);
+      console.log(`Token id: ${record.id}`);
+      console.log(`Expires: ${record.expiresAt ?? "never"}`);
+      console.log("Copy this token now (shown once):");
+      console.log(plain);
+    });
+
+  token
+    .command("list")
+    .alias("status")
+    .description("List token metadata (no secret values)")
+    .option("--config <path>")
+    .action((opts) => {
+      const { tokenStore } = createProfileContext({ configPath: opts.config });
+      for (const t of tokenStore.list()) {
+        console.log(
+          `${t.id}\t${t.profile}\t${t.label ?? "-"}\t${t.createdAt}\t${t.expiresAt ?? "never"}\t${t.lastUsedAt ?? "-"}`,
+        );
+      }
+    });
+
+  token
+    .command("rotate <id>")
+    .description("Rotate a token value")
+    .option("--config <path>")
+    .action((id: string, opts: { config?: string }) => {
+      const { tokenStore } = createProfileContext({ configPath: opts.config });
+      const rotated = tokenStore.rotate(id);
+      if (!rotated) {
+        console.error("Token not found");
+        process.exit(1);
+      }
+      console.log("New token (shown once):");
+      console.log(rotated.plain);
+    });
+
+  token
+    .command("revoke <id>")
+    .description("Revoke a token")
+    .option("--config <path>")
+    .action((id: string, opts: { config?: string }) => {
+      const { tokenStore } = createProfileContext({ configPath: opts.config });
+      if (!tokenStore.revoke(id)) {
+        console.error("Token not found");
+        process.exit(1);
+      }
+      console.log("Revoked", id);
+    });
+
+  token
+    .command("prune")
+    .description("Remove expired token records")
+    .option("--config <path>")
+    .action((opts) => {
+      const { tokenStore } = createProfileContext({ configPath: opts.config });
+      const n = tokenStore.pruneExpired();
+      console.log(`Removed ${n} expired token(s)`);
+    });
+
+  await program.parseAsync(process.argv);
+}
+
+main().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
