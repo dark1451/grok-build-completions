@@ -28,7 +28,7 @@
   },
   "dependencies": {
     "@cursor/sdk": "1.7.0",
-    "commander": "^14.0.0"
+    "commander": "^15.1.0"
   },
   "devDependencies": {
     "@gbc/core": "workspace:*",
