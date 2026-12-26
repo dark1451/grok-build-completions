@@ -1,0 +1,46 @@
+import type { ParsedImage } from "../openai/images.js";
+import type { ModelMapEntry } from "../types/profile.js";
+
+export interface ModelInfo {
+  id: string;
+}
+
+export interface CompletionRequest {
+  prompt: string;
+  images: ParsedImage[];
+  modelId: string;
+  modelParams?: Record<string, unknown>;
+  cwd: string;
+  apiKey: string;
+  signal?: AbortSignal;
+}
+
+export interface CompletionResult {
+  text: string;
+}
+
+/** One incremental assistant text piece (never cumulative). */
+export interface CompletionStreamDelta {
+  delta: string;
+}
+
+export interface SdkAdapter {
+  listModels(apiKey: string, signal?: AbortSignal): Promise<ModelInfo[]>;
+  complete(request: CompletionRequest): Promise<CompletionResult>;
+  streamCompletion(
+    request: CompletionRequest,
+  ): AsyncGenerator<CompletionStreamDelta, CompletionResult>;
+}
+
+export function resolveModelId(
+  requested: string | undefined,
+  defaultModel: string,
+  modelMap: Record<string, ModelMapEntry>,
+): { id: string; params?: Record<string, unknown> } {
+  const name = requested ?? defaultModel;
+  const mapped = Object.hasOwn(modelMap, name) ? modelMap[name] : undefined;
+  if (mapped) {
+    return { id: mapped.id, params: mapped.params };
+  }
+  return { id: name };
+}
