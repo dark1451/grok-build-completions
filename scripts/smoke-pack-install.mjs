@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -20,8 +20,9 @@ function runPnpm(args, opts = {}) {
     return execFileSync("pnpm", args, opts);
   }
   // pnpm 스크립트로 실행됐다면 그 pnpm(npm_execpath)을 그대로 사용합니다.
+  // npm run은 npm_execpath를 npm-cli.js로 설정하므로, 파일 이름이 pnpm인 경우만 재사용합니다.
   const execpath = process.env.npm_execpath;
-  if (execpath && existsSync(execpath) && /\.(exe|[cm]?js)$/i.test(execpath)) {
+  if (execpath && existsSync(execpath) && /^pnpm(\.(exe|[cm]?js))?$/i.test(basename(execpath))) {
     return runTarget(execpath, args, opts);
   }
   // 그 외에는 PATH 순서대로, 각 폴더에서 pnpm 명령이 실제로 가리키는 실행 파일을 찾습니다.
