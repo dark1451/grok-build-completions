@@ -5,7 +5,7 @@ Grok Build Agents SDK(`@cursor/sdk`)를 **OpenAI 호환 HTTP API**로 노출하�
 
 ## 요구 사항
 
-- Node **22.18.0** 이상
+- Node **24.11.0** 이상 (Active LTS, Node 24 전용)
 - Grok Build API 키: [Cursor/Grok Build 대시보드](https://cursor.com)에서 발급 후 **환경 변수**에만 등록 (`GROK_BUILD_API_KEY`)
 - 이 프로그램이 발급하는 **접근 토큰** (Opensky 등 클라이언트용, API 키와 별개)
 
