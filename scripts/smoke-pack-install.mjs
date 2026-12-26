@@ -9,32 +9,40 @@ const nodeDir = dirname(process.execPath);
 
 // Windows에서는 pnpm/npm이 .cmd 셸이라 이름만으로는 실행되지 않습니다.
 // shell 없이 실행하도록 pnpm 실행 파일과 npm CLI 스크립트를 직접 찾습니다.
+function runTarget(target, args, opts) {
+  return /\.[cm]?js$/i.test(target)
+    ? execFileSync(process.execPath, [target, ...args], opts)
+    : execFileSync(target, args, opts);
+}
+
 function runPnpm(args, opts = {}) {
   if (process.platform !== "win32") {
     return execFileSync("pnpm", args, opts);
   }
-  // Node 옆에 설치된 pnpm.exe (예: nvm/npm 전역 설치가 Node 폴더에 있는 경우)
-  const exe = join(nodeDir, "node_modules", "pnpm", "pnpm.exe");
-  if (existsSync(exe)) {
-    return execFileSync(exe, args, opts);
+  // pnpm 스크립트로 실행됐다면 그 pnpm(npm_execpath)을 그대로 사용합니다.
+  const execpath = process.env.npm_execpath;
+  if (execpath && existsSync(execpath) && /\.(exe|[cm]?js)$/i.test(execpath)) {
+    return runTarget(execpath, args, opts);
   }
-  // PATH에서 pnpm 실행 파일이나 pnpm CLI 스크립트를 찾습니다.
+  // 그 외에는 PATH 순서대로, 각 폴더에서 pnpm 명령이 실제로 가리키는 실행 파일을 찾습니다.
   const dirs = (process.env.PATH ?? process.env.Path ?? "").split(";").filter(Boolean);
   for (const dir of dirs) {
-    const candidate = join(dir, "pnpm.exe");
-    if (existsSync(candidate)) {
-      return execFileSync(candidate, args, opts);
+    const exe = join(dir, "pnpm.exe");
+    if (existsSync(exe)) {
+      return execFileSync(exe, args, opts);
     }
-  }
-  for (const dir of dirs) {
+    if (!existsSync(join(dir, "pnpm.cmd")) && !existsSync(join(dir, "pnpm"))) {
+      continue;
+    }
     for (const rel of [
+      ["node_modules", "pnpm", "pnpm.exe"],
       ["node_modules", "pnpm", "bin", "pnpm.cjs"],
       ["node_modules", "pnpm", "bin", "pnpm.mjs"],
       ["node_modules", "corepack", "dist", "pnpm.js"],
     ]) {
       const candidate = join(dir, ...rel);
       if (existsSync(candidate)) {
-        return execFileSync(process.execPath, [candidate, ...args], opts);
+        return runTarget(candidate, args, opts);
       }
     }
   }
