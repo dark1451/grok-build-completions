@@ -1,0 +1,83 @@
+import { type ChildProcess, spawn } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { afterEach, describe, expect, it } from "vitest";
+
+const cliPath = fileURLToPath(new URL("./cli.ts", import.meta.url));
+const dirs: string[] = [];
+const children: ChildProcess[] = [];
+
+afterEach(() => {
+  for (const c of children) {
+    if (c.exitCode === null) c.kill();
+  }
+  children.length = 0;
+  for (const d of dirs) {
+    fs.rmSync(d, { recursive: true, force: true });
+  }
+  dirs.length = 0;
+});
+
+function tempConfig(profile: Record<string, unknown>): { dir: string; configPath: string } {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gbc-cli-"));
+  dirs.push(dir);
+  const configPath = path.join(dir, "config.json");
+  fs.writeFileSync(
+    configPath,
+    JSON.stringify({ defaultProfile: "default", profiles: { default: profile } }),
+  );
+  return { dir, configPath };
+}
+
+function runCli(args: string[]): Promise<{ code: number | null; stdout: string; stderr: string }> {
+  return new Promise((resolve) => {
+    const child = spawn(process.execPath, ["--import", "tsx", cliPath, ...args], {
+      env: { ...process.env, GROK_BUILD_API_KEY: "test-key" },
+    });
+    children.push(child);
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (c) => {
+      stdout += c.toString();
+    });
+    child.stderr.on("data", (c) => {
+      stderr += c.toString();
+    });
+    child.on("exit", (code) => resolve({ code, stdout, stderr }));
+  });
+}
+
+describe("gbc token create", () => {
+  it("rejects an invalid --expires value without creating a token", async () => {
+    const { dir, configPath } = tempConfig({ port: 47831 });
+    const res = await runCli(["token", "create", "--expires", "1y", "--config", configPath]);
+    expect(res.code).toBe(1);
+    expect(res.stderr).toContain("Invalid --expires value: 1y");
+    const storePath = path.join(dir, "tokens.json");
+    const count = fs.existsSync(storePath)
+      ? (JSON.parse(fs.readFileSync(storePath, "utf8")) as { tokens: unknown[] }).tokens.length
+      : 0;
+    expect(count).toBe(0);
+  });
+
+  it("uses tokenDefaultExpiry from the profile when --expires is omitted", async () => {
+    const { configPath } = tempConfig({ port: 47831, tokenDefaultExpiry: "never" });
+    const res = await runCli(["token", "create", "--config", configPath]);
+    expect(res.code).toBe(0);
+    expect(res.stdout).toContain("Expires: never");
+  });
+
+  it("still defaults to 12m when the profile does not set tokenDefaultExpiry", async () => {
+    const { configPath } = tempConfig({ port: 47831 });
+    const res = await runCli(["token", "create", "--config", configPath]);
+    expect(res.code).toBe(0);
+    expect(res.stdout).not.toContain("Expires: never");
+    const line = res.stdout.split(/\r?\n/).find((l) => l.startsWith("Expires: ")) ?? "";
+    const expires = Date.parse(line.slice("Expires: ".length));
+    const months = (expires - Date.now()) / (1000 * 60 * 60 * 24 * 30);
+    expect(months).toBeGreaterThan(11);
+    expect(months).toBeLessThan(13);
+  });
+});

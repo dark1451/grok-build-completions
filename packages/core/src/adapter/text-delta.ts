@@ -1,19 +1,11 @@
 /**
- * SDK `run.stream()` assistant text blocks may be incremental deltas or cumulative
- * snapshots. Emit only the suffix not yet forwarded.
+ * SDK `run.stream()` assistant messages carry `text-delta` pieces, which the SDK
+ * appends to the accumulated assistant text. Every segment is therefore an
+ * incremental delta: append it, even when it repeats earlier text.
  */
 export function normalizeTextDelta(
   previousFull: string,
   segment: string,
 ): { delta: string; full: string } {
-  if (!segment) {
-    return { delta: "", full: previousFull };
-  }
-  if (segment.length >= previousFull.length && segment.startsWith(previousFull)) {
-    return { delta: segment.slice(previousFull.length), full: segment };
-  }
-  if (previousFull.endsWith(segment)) {
-    return { delta: "", full: previousFull };
-  }
   return { delta: segment, full: previousFull + segment };
 }

@@ -37,6 +37,43 @@ describe("TokenStore", () => {
     expect(reader.findByPlainForProfile("default", plain)?.id).toBe(record.id);
   });
 
+  it("server sees CLI create and revoke, and flushes do not undo them", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gbc-tok-"));
+    dirs.push(dir);
+    const server = new TokenStore(dir);
+    const first = server.create("default", "first", "12m");
+    server.touchLastUsed(first.record.id);
+
+    const cli = new TokenStore(dir);
+    const second = cli.create("default", "second", "12m");
+    expect(server.findByPlainForProfile("default", second.plain)?.id).toBe(second.record.id);
+
+    expect(cli.revoke(first.record.id)).toBe(true);
+    server.touchLastUsed(first.record.id);
+    server.flushAllLastUsed();
+    expect(server.findByPlainForProfile("default", first.plain)).toBeUndefined();
+    const ids = server.list().map((t) => t.id);
+    expect(ids).toContain(second.record.id);
+    expect(ids).not.toContain(first.record.id);
+    const onDisk = JSON.parse(fs.readFileSync(path.join(dir, "tokens.json"), "utf8")) as {
+      tokens: Array<{ id: string }>;
+    };
+    expect(onDisk.tokens.map((t) => t.id)).toEqual([second.record.id]);
+  });
+
+  it("rotated token value from another process replaces the old one", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gbc-tok-"));
+    dirs.push(dir);
+    const server = new TokenStore(dir);
+    const original = server.create("default", "rotate", "12m");
+    const cli = new TokenStore(dir);
+    const rotated = cli.rotate(original.record.id);
+    expect(rotated).toBeDefined();
+    expect(server.findByPlainForProfile("default", original.plain)).toBeUndefined();
+    expect(server.findByPlainForProfile("default", rotated?.plain ?? "")?.id).toBe(
+      original.record.id,
+    );
+  });
   it("compares hashes in constant time", () => {
     const a = hashToken("a");
     const b = hashToken("b");

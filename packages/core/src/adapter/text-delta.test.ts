@@ -12,15 +12,19 @@ describe("normalizeTextDelta", () => {
     expect(full).toBe("Hello");
   });
 
-  it("ignores repeated incremental suffix already in full text", () => {
+  it("keeps an incremental delta that repeats a suffix of the text so far", () => {
     const a = normalizeTextDelta("Hello", "lo");
-    expect(a).toEqual({ delta: "", full: "Hello" });
+    expect(a).toEqual({ delta: "lo", full: "Hellolo" });
   });
 
-  it("treats cumulative snapshots as deltas", () => {
-    const a = normalizeTextDelta("", "Hello");
-    expect(a).toEqual({ delta: "Hello", full: "Hello" });
-    const b = normalizeTextDelta(a.full, "Hello world");
-    expect(b).toEqual({ delta: " world", full: "Hello world" });
+  it("keeps an incremental delta that repeats the text so far", () => {
+    const a = normalizeTextDelta("ha", "ha");
+    expect(a).toEqual({ delta: "ha", full: "haha" });
+    const b = normalizeTextDelta("ab", "abc");
+    expect(b).toEqual({ delta: "abc", full: "ababc" });
+  });
+
+  it("keeps an empty delta empty", () => {
+    expect(normalizeTextDelta("Hello", "")).toEqual({ delta: "", full: "Hello" });
   });
 });
