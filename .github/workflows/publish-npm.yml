@@ -11,21 +11,31 @@ permissions:
   contents: read
   actions: read
 
+# 같은 버전을 가진 서로 다른 커밋이 동시에 게시되지 않도록 전체 실행을 직렬화합니다.
 concurrency:
-  group: publish-npm-${{ github.event.workflow_run.head_sha || github.sha }}
+  group: publish-npm
   cancel-in-progress: false
 
 jobs:
   gate:
     name: version gate
+    # workflow_run: 이 저장소의 main에 push되어 성공한 CI만 허용합니다 (포크 PR의 head 브랜치가 main인 경우 제외).
+    # workflow_dispatch: main 브랜치에서 실행한 경우만 허용합니다.
     if: >-
       ${{
-        github.event_name == 'workflow_dispatch' ||
-        (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success')
+        (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
+        (
+          github.event_name == 'workflow_run' &&
+          github.event.workflow_run.conclusion == 'success' &&
+          github.event.workflow_run.event == 'push' &&
+          github.event.workflow_run.head_branch == 'main' &&
+          github.event.workflow_run.head_repository.full_name == github.repository
+        )
       }}
     runs-on: ubuntu-latest
     outputs:
       publish: ${{ steps.decide.outputs.publish }}
+      release: ${{ steps.decide.outputs.release }}
       version: ${{ steps.version.outputs.version }}
       sha: ${{ steps.sha.outputs.sha }}
     steps:
@@ -73,17 +83,35 @@ jobs:
           v=$(node -p "JSON.parse(require('node:fs').readFileSync('apps/cli/package.json','utf8')).version")
           echo "version=$v" >> "$GITHUB_OUTPUT"
 
-      - name: Skip if version already on npm
+      - name: Decide publish and release
         id: decide
         env:
           VERSION: ${{ steps.version.outputs.version }}
+          SHA: ${{ steps.sha.outputs.sha }}
         run: |
-          if npm view "grok-build-completions@${VERSION}" version >/dev/null 2>&1; then
+          set +e
+          out=$(npm view "grok-build-completions@${VERSION}" version 2>&1)
+          code=$?
+          set -e
+          if [ "$code" -eq 0 ]; then
             echo "publish=false" >> "$GITHUB_OUTPUT"
-            echo "grok-build-completions@${VERSION} is already on npm; skipping publish."
-          else
+            # 게시 후 태그/Release 단계가 실패했던 경우, 게시된 커밋(gitHead)이 이 커밋과 같을 때만 태그/Release를 다시 시도합니다.
+            git_head=$(npm view "grok-build-completions@${VERSION}" gitHead 2>/dev/null || true)
+            if [ -n "$git_head" ] && [ "$git_head" = "$SHA" ]; then
+              echo "release=true" >> "$GITHUB_OUTPUT"
+              echo "grok-build-completions@${VERSION} is already on npm from this commit; will ensure tag and release."
+            else
+              echo "release=false" >> "$GITHUB_OUTPUT"
+              echo "grok-build-completions@${VERSION} is already on npm (gitHead=${git_head:-none}); skipping publish."
+            fi
+          elif printf '%s' "$out" | grep -q 'E404'; then
             echo "publish=true" >> "$GITHUB_OUTPUT"
+            echo "release=true" >> "$GITHUB_OUTPUT"
             echo "Will publish grok-build-completions@${VERSION}"
+          else
+            printf '%s\n' "$out"
+            echo "npm view failed for a reason other than a missing package or version."
+            exit 1
           fi
 
   verify:
@@ -147,7 +175,16 @@ jobs:
   release:
     name: tag and GitHub release
     needs: [gate, publish]
-    if: needs.gate.outputs.publish == 'true'
+    if: >-
+      ${{
+        always() &&
+        needs.gate.result == 'success' &&
+        needs.gate.outputs.release == 'true' &&
+        (
+          needs.publish.result == 'success' ||
+          (needs.gate.outputs.publish == 'false' && needs.publish.result == 'skipped')
+        )
+      }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -157,14 +194,24 @@ jobs:
           ref: ${{ needs.gate.outputs.sha }}
 
       - name: Create annotated tag
+        env:
+          SHA: ${{ needs.gate.outputs.sha }}
         run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
           tag="v${{ needs.gate.outputs.version }}"
-          if git rev-parse "$tag" >/dev/null 2>&1; then
-            echo "Tag $tag already exists"
+          remote=$(git ls-remote origin "refs/tags/${tag}" "refs/tags/${tag}^{}")
+          if [ -n "$remote" ]; then
+            peeled=$(printf '%s\n' "$remote" | awk '/\^\{\}$/ { print $1 }')
+            direct=$(printf '%s\n' "$remote" | awk '!/\^\{\}$/ { print $1 }')
+            target=${peeled:-$direct}
+            if [ "$target" != "$SHA" ]; then
+              echo "Tag $tag already exists on a different commit ($target), expected $SHA"
+              exit 1
+            fi
+            echo "Tag $tag already exists on $SHA"
           else
-            git tag -a "$tag" -m "Release $tag"
+            git config user.name "github-actions[bot]"
+            git config user.email "github-actions[bot]@users.noreply.github.com"
+            git tag -a "$tag" "$SHA" -m "Release $tag"
             git push origin "$tag"
           fi
 
