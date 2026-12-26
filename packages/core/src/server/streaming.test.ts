@@ -214,4 +214,66 @@ describe("streaming SSE", () => {
       await handle.close();
     }
   });
+
+  it("streams decoded text incrementally when tools request a JSON text envelope", async () => {
+    const port = 48_500 + Math.floor(Math.random() * 100);
+    const { profile, store, token } = tempProfile(port);
+    const envelope = JSON.stringify({ text: "Hello world" });
+    const adapter = new MockSdkAdapter({
+      responder: () => envelope,
+      chunksFor: (text) => [text.slice(0, 12), text.slice(12, 16), text.slice(16)],
+      chunkDelayMs: 80,
+    });
+    const handle = await createHttpServer({ profile, adapter, tokenStore: store });
+    try {
+      const res = await fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          model: "grok-4.7",
+          stream: true,
+          messages: [{ role: "user", content: "Hi" }],
+          tools: [
+            {
+              type: "function",
+              function: { name: "get_weather", parameters: { type: "object", properties: {} } },
+            },
+          ],
+        }),
+      });
+      expect(res.status).toBe(200);
+      const reader = res.body?.getReader();
+      if (!reader) {
+        throw new Error("missing response body");
+      }
+      const decoder = new TextDecoder();
+      let buf = "";
+      const deadline = Date.now() + 3000;
+      while (!buf.includes('"content":"Hel"') && Date.now() < deadline) {
+        const { value, done } = await reader.read();
+        if (done) {
+          break;
+        }
+        buf += decoder.decode(value, { stream: true });
+      }
+      expect(buf).toContain('"content":"Hel"');
+      expect(buf).not.toContain("world");
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) {
+          break;
+        }
+        buf += decoder.decode(value, { stream: true });
+      }
+      const pieces = contentPieces(parseSsePayloads(buf));
+      expect(pieces.join("")).toBe("Hello world");
+      expect(pieces.length).toBeGreaterThan(1);
+      expect(buf.trimEnd().endsWith("data: [DONE]")).toBe(true);
+    } finally {
+      await handle.close();
+    }
+  });
 });

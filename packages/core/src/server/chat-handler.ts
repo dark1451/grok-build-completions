@@ -1,6 +1,6 @@
 import crypto from "node:crypto";
 import type { ServerResponse } from "node:http";
-import { shouldBufferToolStream } from "../adapter/stream-policy.js";
+import { scanToolEnvelope } from "../adapter/json-text-stream.js";
 import type { SdkAdapter } from "../adapter/types.js";
 import { resolveModelId } from "../adapter/types.js";
 import type { JsonLogger } from "../logger/json-logger.js";
@@ -147,8 +147,9 @@ export class ChatHandler {
 
   /**
    * Incremental OpenAI SSE: forward SDK text deltas as they arrive.
-   * Tool requests: stream plain text until JSON envelope is detected, then buffer
-   * (per {@link shouldBufferToolStream}) and emit tool_calls once validated.
+   * Tool requests: the model answers with a JSON envelope. A {"text":"..."} envelope
+   * is decoded incrementally and forwarded as content deltas; {"tool":...} envelopes
+   * are buffered and emitted as tool_calls once validated. Plain text is forwarded as-is.
    */
   async handleStream(
     body: ChatCompletionRequest,
@@ -186,6 +187,8 @@ export class ChatHandler {
         const streamLive = attempt === 0;
         let rawText = "";
         let streamedDeltas = false;
+        let envelopeStreamed = "";
+        let plainForwarded = 0;
 
         if (streamLive && tools.length === 0) {
           const iter = this.adapter.streamCompletion({
@@ -218,10 +221,25 @@ export class ChatHandler {
           let next = await iter.next();
           while (!next.done) {
             rawText += next.value.delta;
-            if (!shouldBufferToolStream(rawText)) {
-              streamedDeltas = true;
-              writer.writeContentDelta(next.value.delta);
+            const scan = scanToolEnvelope(rawText);
+            if (scan.kind === "plain") {
+              // Model ignored the JSON envelope instruction and answered in plain text.
+              const piece = rawText.slice(plainForwarded);
+              plainForwarded = rawText.length;
+              if (piece) {
+                streamedDeltas = true;
+                writer.writeContentDelta(piece);
+              }
+            } else if (scan.kind === "text" && scan.text.startsWith(envelopeStreamed)) {
+              // Text envelope {"text":"..."}: forward the decoded string as it grows.
+              const piece = scan.text.slice(envelopeStreamed.length);
+              envelopeStreamed = scan.text;
+              if (piece) {
+                streamedDeltas = true;
+                writer.writeContentDelta(piece);
+              }
             }
+            // "tool" envelopes and undecided prefixes stay buffered until validated.
             next = await iter.next();
           }
           rawText = next.value.text;
@@ -261,6 +279,12 @@ export class ChatHandler {
           const text = parsed.text;
           if (!streamedDeltas) {
             writer.writeContentDelta(text);
+          } else if (
+            envelopeStreamed &&
+            text.startsWith(envelopeStreamed) &&
+            text.length > envelopeStreamed.length
+          ) {
+            writer.writeContentDelta(text.slice(envelopeStreamed.length));
           }
           this.log.info("chat completion stream", {
             requestId: options.requestId,
