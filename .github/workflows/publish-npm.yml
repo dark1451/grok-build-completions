@@ -15,6 +15,7 @@ permissions:
 concurrency:
   group: publish-npm
   cancel-in-progress: false
+  queue: max
 
 jobs:
   gate:
@@ -96,7 +97,15 @@ jobs:
           if [ "$code" -eq 0 ]; then
             echo "publish=false" >> "$GITHUB_OUTPUT"
             # 게시 후 태그/Release 단계가 실패했던 경우, 게시된 커밋(gitHead)이 이 커밋과 같을 때만 태그/Release를 다시 시도합니다.
-            git_head=$(npm view "grok-build-completions@${VERSION}" gitHead 2>/dev/null || true)
+            set +e
+            git_head=$(npm view "grok-build-completions@${VERSION}" gitHead 2>&1)
+            head_code=$?
+            set -e
+            if [ "$head_code" -ne 0 ]; then
+              printf '%s\n' "$git_head"
+              echo "npm view gitHead failed; failing so the release step can be retried."
+              exit 1
+            fi
             if [ -n "$git_head" ] && [ "$git_head" = "$SHA" ]; then
               echo "release=true" >> "$GITHUB_OUTPUT"
               echo "grok-build-completions@${VERSION} is already on npm from this commit; will ensure tag and release."
