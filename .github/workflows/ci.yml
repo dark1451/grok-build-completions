@@ -40,13 +40,31 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm typecheck
 
-  test:
-    name: test (${{ matrix.os }}, node ${{ matrix.node }})
-    runs-on: ${{ matrix.os }}
+  test-windows:
+    name: test (windows-latest, node ${{ matrix.node }})
+    runs-on: windows-latest
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-latest]
+        node: [22, 24]
+    steps:
+      - uses: actions/checkout@v4.2.2
+      - uses: pnpm/action-setup@v4.1.0
+      - uses: actions/setup-node@v4.4.0
+        with:
+          node-version: ${{ matrix.node }}
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm test
+
+  # macOS runners are scarce; run Node versions one at a time to avoid queue timeouts.
+  test-macos:
+    name: test (macos-latest, node ${{ matrix.node }})
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
         node: [22, 24]
     steps:
       - uses: actions/checkout@v4.2.2
@@ -75,7 +93,7 @@ jobs:
   ci-ok:
     name: ci-ok
     if: always()
-    needs: [lint, typecheck, test, build]
+    needs: [lint, typecheck, test-windows, test-macos, build]
     runs-on: ubuntu-latest
     steps:
       - name: Verify required jobs
