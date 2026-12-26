@@ -37,7 +37,13 @@ export async function createHttpServer(options: CreateServerOptions): Promise<Ht
 
   const server = http.createServer(async (req, res) => {
     const requestId = cryptoRandomId();
-    const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
+    let url: URL;
+    try {
+      url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
+    } catch {
+      sendJson(res, 400, HTTP.badRequest("Invalid request URL").body);
+      return;
+    }
 
     try {
       if (req.method === "GET" && url.pathname === "/v1/models") {
@@ -105,7 +111,8 @@ async function handleModels(
   try {
     let models = ctx.modelsCache.get();
     if (!models) {
-      models = await ctx.adapter.listModels(ctx.apiKey, controller.signal);
+      models = await abortable(ctx.adapter.listModels(ctx.apiKey, controller.signal), controller);
+      controller.signal.throwIfAborted();
       ctx.modelsCache.set(models);
     }
     sendJson(res, 200, {
@@ -113,7 +120,11 @@ async function handleModels(
       data: models.map((m) => ({ id: m.id, object: "model", created: 0, owned_by: "gbc" })),
     });
   } catch {
-    sendJson(res, 504, HTTP.timeout("/v1/models timed out").body);
+    if (controller.signal.aborted) {
+      sendJson(res, 504, HTTP.timeout("/v1/models timed out").body);
+    } else {
+      sendJson(res, 502, HTTP.apiError("Failed to list models").body);
+    }
   } finally {
     clearTimeout(timeout);
     if (auth.tokenId !== "override") {
@@ -262,4 +273,26 @@ function listen(server: http.Server, host: string, port: number): Promise<void> 
 
 function cryptoRandomId(): string {
   return Math.random().toString(36).slice(2, 10);
+}
+
+function abortable<T>(promise: Promise<T>, controller: AbortController): Promise<T> {
+  if (controller.signal.aborted) {
+    return Promise.reject(new DOMException("Aborted", "AbortError"));
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = (): void => {
+      reject(new DOMException("Aborted", "AbortError"));
+    };
+    controller.signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        controller.signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (error: unknown) => {
+        controller.signal.removeEventListener("abort", onAbort);
+        reject(error);
+      },
+    );
+  });
 }

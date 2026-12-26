@@ -57,10 +57,17 @@ export async function runCheck(
   }
 
   const portFree = await isPortFree(profile.host, profile.port);
+  const serverOnPort =
+    Boolean(lock && isProcessAlive(lock.pid) && lock.port === profile.port) && !portFree;
+  const portOk = portFree || serverOnPort;
   items.push({
     name: "port",
-    ok: portFree,
-    detail: portFree ? `${profile.host}:${profile.port} available` : `port ${profile.port} in use`,
+    ok: portOk,
+    detail: portFree
+      ? `${profile.host}:${profile.port} available`
+      : serverOnPort
+        ? `${profile.host}:${profile.port} in use by this profile (pid ${lock?.pid})`
+        : `port ${profile.port} in use`,
   });
 
   if (key) {

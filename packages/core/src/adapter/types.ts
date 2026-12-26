@@ -38,7 +38,7 @@ export function resolveModelId(
   modelMap: Record<string, ModelMapEntry>,
 ): { id: string; params?: Record<string, unknown> } {
   const name = requested ?? defaultModel;
-  const mapped = modelMap[name];
+  const mapped = Object.hasOwn(modelMap, name) ? modelMap[name] : undefined;
   if (mapped) {
     return { id: mapped.id, params: mapped.params };
   }

@@ -12,6 +12,11 @@ describe("normalizeTextDelta", () => {
     expect(full).toBe("Hello");
   });
 
+  it("ignores repeated incremental suffix already in full text", () => {
+    const a = normalizeTextDelta("Hello", "lo");
+    expect(a).toEqual({ delta: "", full: "Hello" });
+  });
+
   it("treats cumulative snapshots as deltas", () => {
     const a = normalizeTextDelta("", "Hello");
     expect(a).toEqual({ delta: "Hello", full: "Hello" });

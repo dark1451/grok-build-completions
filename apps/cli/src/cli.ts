@@ -4,6 +4,7 @@ import {
   CursorSdkAdapter,
   createHttpServer,
   createProfileContext,
+  isTokenExpiryOption,
   listModelsForCli,
   prepareStart,
   removeLock,
@@ -59,9 +60,15 @@ async function main(): Promise<void> {
           `gbc listening on http://${prep.profile.host}:${server.port}/v1 (profile ${prep.profile.name})`,
         );
 
+        let shuttingDown = false;
         const shutdown = async () => {
+          if (shuttingDown) {
+            return;
+          }
+          shuttingDown = true;
           prep.tokenStore.flushAllLastUsed();
-          await server.close();
+          server.server.closeAllConnections?.();
+          await server.close().catch(() => undefined);
           removeLock(prep.profile.dataDir, prep.profile.name);
           process.exit(0);
         };
@@ -113,11 +120,16 @@ async function main(): Promise<void> {
     .command("create")
     .description("Create an access token (shown once)")
     .option("--label <name>")
-    .option("--expires <when>", "3m|6m|12m|never", "12m")
+    .option("--expires <when>", "3m|6m|12m|never")
     .option("--config <path>")
     .action((opts) => {
       const { profile, tokenStore } = createProfileContext({ configPath: opts.config });
-      const expiry = opts.expires as TokenExpiryOption;
+      const expiryRaw = (opts.expires ?? profile.tokenDefaultExpiry) as string;
+      if (!isTokenExpiryOption(expiryRaw)) {
+        console.error(`Invalid --expires value: ${expiryRaw} (use 3m, 6m, 12m, or never)`);
+        process.exit(1);
+      }
+      const expiry: TokenExpiryOption = expiryRaw;
       const { plain, record } = tokenStore.create(profile.name, opts.label ?? null, expiry);
       console.log(`Token id: ${record.id}`);
       console.log(`Expires: ${record.expiresAt ?? "never"}`);

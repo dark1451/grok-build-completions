@@ -5,6 +5,7 @@ export type ChatMessage = {
   role: string;
   content?: unknown;
   tool_calls?: unknown;
+  tool_call_id?: string;
   name?: string;
 };
 
@@ -26,6 +27,9 @@ export function messagesToPrompt(messages: ChatMessage[], toolsJson: string | nu
     }
     if (msg.name) {
       lines.push(`(name) ${msg.name}`);
+    }
+    if (msg.tool_call_id) {
+      lines.push(`(tool_call_id) ${msg.tool_call_id}`);
     }
     lines.push("");
   }

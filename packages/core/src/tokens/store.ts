@@ -55,7 +55,24 @@ export class TokenStore {
     this.data = this.readFromDisk();
   }
 
+  /** Re-read tokens.json so CLI create/revoke/rotate is visible to a running server. */
+  reloadFromDisk(): void {
+    if (!fs.existsSync(this.filePath)) {
+      this.data = { tokens: [] };
+      return;
+    }
+    const fresh = this.parseFile();
+    for (const [id, at] of this.dirtyLastUsed) {
+      const idx = fresh.tokens.findIndex((t) => t.id === id);
+      if (idx !== -1) {
+        fresh.tokens[idx] = { ...fresh.tokens[idx], lastUsedAt: at };
+      }
+    }
+    this.data = fresh;
+  }
+
   list(): TokenRecord[] {
+    this.reloadFromDisk();
     return [...this.data.tokens];
   }
 
@@ -135,6 +152,7 @@ export class TokenStore {
   }
 
   flushAllLastUsed(): void {
+    this.reloadFromDisk();
     for (const [id, at] of this.dirtyLastUsed) {
       const idx = this.data.tokens.findIndex((t) => t.id === id);
       if (idx !== -1) {
@@ -148,6 +166,7 @@ export class TokenStore {
   }
 
   private flushLastUsed(id: string, at: string): void {
+    this.reloadFromDisk();
     const idx = this.data.tokens.findIndex((t) => t.id === id);
     if (idx !== -1) {
       this.data.tokens[idx] = { ...this.data.tokens[idx], lastUsedAt: at };
@@ -158,6 +177,7 @@ export class TokenStore {
   }
 
   findByPlainForProfile(profile: string, plain: string): TokenRecord | undefined {
+    this.reloadFromDisk();
     const h = hashToken(plain);
     return this.data.tokens.find((t) => {
       if (t.profile !== profile) {
@@ -175,6 +195,10 @@ export class TokenStore {
       this.writeAtomic({ tokens: [] });
       return { tokens: [] };
     }
+    return this.parseFile();
+  }
+
+  private parseFile(): { tokens: TokenRecord[] } {
     const parsed = JSON.parse(fs.readFileSync(this.filePath, "utf8")) as unknown;
     return storeSchema.parse(parsed);
   }

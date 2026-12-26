@@ -32,7 +32,7 @@ export {
   StartError,
 } from "./start/prepare-start.js";
 export { authenticateRequest, parseBearerHeader } from "./tokens/auth.js";
-export { expiryToDate, isExpired } from "./tokens/expiry.js";
+export { expiryToDate, isExpired, isTokenExpiryOption } from "./tokens/expiry.js";
 export { hashToken, type TokenRecord, TokenStore } from "./tokens/store.js";
 export type {
   AppConfigFile,

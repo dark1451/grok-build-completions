@@ -1,5 +1,11 @@
 import type { TokenExpiryOption } from "../types/profile.js";
 
+const TOKEN_EXPIRY_OPTIONS = new Set<TokenExpiryOption>(["3m", "6m", "12m", "never"]);
+
+export function isTokenExpiryOption(value: string): value is TokenExpiryOption {
+  return TOKEN_EXPIRY_OPTIONS.has(value as TokenExpiryOption);
+}
+
 export function expiryToDate(option: TokenExpiryOption, from = new Date()): Date | null {
   if (option === "never") {
     return null;

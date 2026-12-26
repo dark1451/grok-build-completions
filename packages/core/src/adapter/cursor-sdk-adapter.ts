@@ -12,6 +12,7 @@ export class CursorSdkAdapter implements SdkAdapter {
   async listModels(apiKey: string, signal?: AbortSignal): Promise<ModelInfo[]> {
     signal?.throwIfAborted();
     const models = await Cursor.models.list({ apiKey });
+    signal?.throwIfAborted();
     return models.map((m) => ({ id: m.id }));
   }
 

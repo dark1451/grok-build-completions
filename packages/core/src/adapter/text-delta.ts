@@ -9,8 +9,11 @@ export function normalizeTextDelta(
   if (!segment) {
     return { delta: "", full: previousFull };
   }
-  if (previousFull.length > 0 && segment.startsWith(previousFull)) {
+  if (segment.length >= previousFull.length && segment.startsWith(previousFull)) {
     return { delta: segment.slice(previousFull.length), full: segment };
+  }
+  if (previousFull.endsWith(segment)) {
+    return { delta: "", full: previousFull };
   }
   return { delta: segment, full: previousFull + segment };
 }

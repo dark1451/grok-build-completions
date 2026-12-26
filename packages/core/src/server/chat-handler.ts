@@ -272,6 +272,10 @@ export class ChatHandler {
         }
         if ("error" in parsed) {
           lastError = parsed.error;
+          if (streamedDeltas) {
+            writer.writeError(HTTP.apiError(lastError).body);
+            return;
+          }
           attempt++;
           continue;
         }
@@ -299,6 +303,10 @@ export class ChatHandler {
           const content = parsed.kind === "tool" ? JSON.stringify(parsed) : rawText;
           writer.writeContentDelta(content);
           writer.finish("stop");
+          return;
+        }
+        if (plainForwarded > 0) {
+          writer.writeError(HTTP.apiError("Model output mixed plain text with a tool call").body);
           return;
         }
         const tc = toOpenAIToolCalls(parsed.name, parsed.arguments);
@@ -387,6 +395,14 @@ export function validateImagesInMessages(messages: ChatMessage[]): void {
           if ("error" in parsed) {
             throw new ServerError(400, "invalid_request_error", parsed.error);
           }
+          continue;
+        }
+        if (typeof url === "string" && url.length > 0) {
+          throw new ServerError(
+            400,
+            "invalid_request_error",
+            "Only data: image URLs are supported",
+          );
         }
       }
     }
