@@ -9,7 +9,6 @@ import type { TokenStore } from "../tokens/store.js";
 import type { ResolvedProfile } from "../types/profile.js";
 import { type ChatCompletionRequest, ChatHandler, ServerError } from "./chat-handler.js";
 import { ModelsCache } from "./models-cache.js";
-import { writeSseFromCompletion } from "./sse.js";
 
 const MAX_BODY_BYTES = 20 * 1024 * 1024;
 
@@ -160,22 +159,33 @@ async function handleChat(
 
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), ctx.profile.requestTimeoutMs);
-  req.on("close", () => controller.abort());
+  const abortRequest = (): void => controller.abort();
+  req.on("close", abortRequest);
+  req.on("aborted", abortRequest);
 
   try {
-    const completion = await ctx.chat.handle(body, {
-      requestId: ctx.requestId,
-      signal: controller.signal,
-    });
     if (body.stream === true) {
-      writeSseFromCompletion(res, completion);
+      res.on("close", abortRequest);
+      await ctx.chat.handleStream(
+        body,
+        { requestId: ctx.requestId, signal: controller.signal },
+        res,
+      );
     } else {
+      const completion = await ctx.chat.handle(body, {
+        requestId: ctx.requestId,
+        signal: controller.signal,
+      });
       sendJson(res, 200, completion);
     }
     if (auth.tokenId !== "override") {
       ctx.tokenStore.touchLastUsed(auth.tokenId);
     }
   } catch (err) {
+    if (res.headersSent) {
+      ctx.log.error("stream error after headers", { requestId: ctx.requestId, error: String(err) });
+      return;
+    }
     if (err instanceof ServerError) {
       sendJson(res, err.status, openAIErr(err.type, err.message));
       return;

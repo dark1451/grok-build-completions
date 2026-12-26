@@ -91,10 +91,10 @@ describe("HTTP contract", () => {
     const adapter = new MockSdkAdapter([{ id: "grok-4.7" }], () => "OK");
     const handle = await createHttpServer({ profile, adapter, tokenStore: store });
     try {
-      const res = await fetch("http://127.0.0.1:" + port + "/v1/chat/completions", {
+      const res = await fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
         method: "POST",
         headers: {
-          Authorization: "Bearer " + token,
+          Authorization: `Bearer ${token}`,
           "Content-Type": "application/json",
         },
         body: JSON.stringify({
@@ -108,10 +108,10 @@ describe("HTTP contract", () => {
       };
       expect(json.choices[0]?.message.content).toBe("OK");
 
-      const streamed = await fetch("http://127.0.0.1:" + port + "/v1/chat/completions", {
+      const streamed = await fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
         method: "POST",
         headers: {
-          Authorization: "Bearer " + token,
+          Authorization: `Bearer ${token}`,
           "Content-Type": "application/json",
         },
         body: JSON.stringify({
@@ -122,7 +122,8 @@ describe("HTTP contract", () => {
       });
       expect(streamed.status).toBe(200);
       const sse = await streamed.text();
-      expect(sse).toContain('"content":"OK"');
+      expect(sse).toContain('"content":"O"');
+      expect(sse).toContain('"content":"K"');
       expect(sse.trimEnd().endsWith("data: [DONE]")).toBe(true);
     } finally {
       await handle.close();

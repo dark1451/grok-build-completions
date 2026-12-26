@@ -13,16 +13,23 @@ export interface CompletionRequest {
   cwd: string;
   apiKey: string;
   signal?: AbortSignal;
-  onTextDelta?: (chunk: string) => void;
 }
 
 export interface CompletionResult {
   text: string;
 }
 
+/** One incremental assistant text piece (never cumulative). */
+export interface CompletionStreamDelta {
+  delta: string;
+}
+
 export interface SdkAdapter {
   listModels(apiKey: string, signal?: AbortSignal): Promise<ModelInfo[]>;
   complete(request: CompletionRequest): Promise<CompletionResult>;
+  streamCompletion(
+    request: CompletionRequest,
+  ): AsyncGenerator<CompletionStreamDelta, CompletionResult>;
 }
 
 export function resolveModelId(

@@ -1,5 +1,12 @@
 import { Agent, Cursor, readOnlyFs, tempFs } from "@cursor/sdk";
-import type { CompletionRequest, CompletionResult, ModelInfo, SdkAdapter } from "./types.js";
+import { normalizeTextDelta } from "./text-delta.js";
+import type {
+  CompletionRequest,
+  CompletionResult,
+  CompletionStreamDelta,
+  ModelInfo,
+  SdkAdapter,
+} from "./types.js";
 
 export class CursorSdkAdapter implements SdkAdapter {
   async listModels(apiKey: string, signal?: AbortSignal): Promise<ModelInfo[]> {
@@ -9,6 +16,17 @@ export class CursorSdkAdapter implements SdkAdapter {
   }
 
   async complete(request: CompletionRequest): Promise<CompletionResult> {
+    const iter = this.streamCompletion(request);
+    let next = await iter.next();
+    while (!next.done) {
+      next = await iter.next();
+    }
+    return next.value;
+  }
+
+  async *streamCompletion(
+    request: CompletionRequest,
+  ): AsyncGenerator<CompletionStreamDelta, CompletionResult> {
     const fs = readOnlyFs(tempFs({}));
     const agent = await Agent.create({
       apiKey: request.apiKey,
@@ -20,8 +38,9 @@ export class CursorSdkAdapter implements SdkAdapter {
       },
     });
 
+    let run: Awaited<ReturnType<typeof agent.send>> | undefined;
     try {
-      const run = await agent.send(
+      run = await agent.send(
         {
           text: request.prompt,
           images: request.images.map((img) => ({
@@ -29,29 +48,39 @@ export class CursorSdkAdapter implements SdkAdapter {
             mimeType: img.mimeType,
           })),
         },
-        {},
+        { signal: request.signal },
       );
 
-      if (request.onTextDelta && run.supports("stream")) {
-        let text = "";
-        for await (const msg of run.stream()) {
-          request.signal?.throwIfAborted();
-          if (msg.type === "assistant") {
-            for (const block of msg.message.content) {
-              if (block.type === "text" && block.text) {
-                text += block.text;
-                request.onTextDelta(block.text);
+      const onAbort = (): void => {
+        void run?.cancel().catch(() => undefined);
+      };
+      request.signal?.addEventListener("abort", onAbort, { once: true });
+      try {
+        let streamedFull = "";
+
+        if (run.supports("stream")) {
+          for await (const msg of run.stream()) {
+            request.signal?.throwIfAborted();
+            if (msg.type === "assistant") {
+              for (const block of msg.message.content) {
+                if (block.type === "text" && block.text) {
+                  const { delta, full } = normalizeTextDelta(streamedFull, block.text);
+                  streamedFull = full;
+                  if (delta) {
+                    yield { delta };
+                  }
+                }
               }
             }
           }
         }
-        const result = await run.wait();
-        const final = result.result ?? text;
-        return { text: final };
-      }
 
-      const result = await run.wait();
-      return { text: result.result ?? "" };
+        const result = await run.wait();
+        const final = result.result ?? streamedFull;
+        return { text: final };
+      } finally {
+        request.signal?.removeEventListener("abort", onAbort);
+      }
     } finally {
       agent.close();
     }

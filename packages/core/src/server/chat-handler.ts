@@ -1,7 +1,10 @@
 import crypto from "node:crypto";
+import type { ServerResponse } from "node:http";
+import { shouldBufferToolStream } from "../adapter/stream-policy.js";
 import type { SdkAdapter } from "../adapter/types.js";
 import { resolveModelId } from "../adapter/types.js";
 import type { JsonLogger } from "../logger/json-logger.js";
+import { HTTP } from "../openai/errors.js";
 import { isHttpImageUrl, parseDataImageUrl } from "../openai/images.js";
 import { type ChatMessage, messagesToPrompt } from "../openai/prompt-builder.js";
 import {
@@ -10,6 +13,7 @@ import {
   toOpenAIToolCalls,
 } from "../openai/tool-emulator.js";
 import type { ResolvedProfile } from "../types/profile.js";
+import { SseStreamWriter } from "./sse.js";
 
 export interface ChatCompletionRequest {
   model?: string;
@@ -139,6 +143,177 @@ export class ChatHandler {
     }
 
     throw new ServerError(502, "api_error", lastError);
+  }
+
+  /**
+   * Incremental OpenAI SSE: forward SDK text deltas as they arrive.
+   * Tool requests: stream plain text until JSON envelope is detected, then buffer
+   * (per {@link shouldBufferToolStream}) and emit tool_calls once validated.
+   */
+  async handleStream(
+    body: ChatCompletionRequest,
+    options: { requestId: string; signal: AbortSignal },
+    res: ServerResponse,
+  ): Promise<void> {
+    if (this.inflight >= this.profile.maxConcurrent) {
+      throw new ServerError(503, "server_error", "Too many concurrent requests");
+    }
+    this.inflight++;
+    let writer: SseStreamWriter | undefined;
+    try {
+      const tools = body.tools ?? [];
+      const toolsJson = tools.length > 0 ? JSON.stringify(tools) : null;
+      validateImagesInMessages(body.messages);
+
+      const { text: prompt, images } = messagesToPrompt(body.messages, toolsJson);
+      const { id: modelId, params } = resolveModelId(
+        body.model,
+        this.profile.model,
+        this.profile.modelMap,
+      );
+
+      writer = SseStreamWriter.begin(res, modelId);
+      const started = Date.now();
+      let attempt = 0;
+      let lastError = "Model output invalid";
+
+      while (attempt <= this.profile.maxRepairRetries) {
+        options.signal.throwIfAborted();
+        const repairHint =
+          attempt === 0
+            ? ""
+            : `\n\nPrevious response failed validation: ${lastError}. Fix the JSON and respond again.`;
+        const streamLive = attempt === 0;
+        let rawText = "";
+        let streamedDeltas = false;
+
+        if (streamLive && tools.length === 0) {
+          const iter = this.adapter.streamCompletion({
+            prompt: prompt + repairHint,
+            images,
+            modelId,
+            modelParams: params,
+            cwd: this.profile.stateDir,
+            apiKey: this.apiKey,
+            signal: options.signal,
+          });
+          let next = await iter.next();
+          while (!next.done) {
+            rawText += next.value.delta;
+            streamedDeltas = true;
+            writer.writeContentDelta(next.value.delta);
+            next = await iter.next();
+          }
+          rawText = next.value.text;
+        } else if (streamLive && tools.length > 0) {
+          const iter = this.adapter.streamCompletion({
+            prompt: prompt + repairHint,
+            images,
+            modelId,
+            modelParams: params,
+            cwd: this.profile.stateDir,
+            apiKey: this.apiKey,
+            signal: options.signal,
+          });
+          let next = await iter.next();
+          while (!next.done) {
+            rawText += next.value.delta;
+            if (!shouldBufferToolStream(rawText)) {
+              streamedDeltas = true;
+              writer.writeContentDelta(next.value.delta);
+            }
+            next = await iter.next();
+          }
+          rawText = next.value.text;
+        } else {
+          const result = await this.adapter.complete({
+            prompt: prompt + repairHint,
+            images,
+            modelId,
+            modelParams: params,
+            cwd: this.profile.stateDir,
+            apiKey: this.apiKey,
+            signal: options.signal,
+          });
+          rawText = result.text;
+        }
+
+        const parsed = parseModelOutput(rawText, tools);
+        if (tools.length === 0 && "error" in parsed && rawText.trim()) {
+          if (!streamedDeltas) {
+            writer.writeContentDelta(rawText.trim());
+          }
+          this.log.info("chat completion stream", {
+            requestId: options.requestId,
+            model: modelId,
+            durationMs: Date.now() - started,
+            kind: "text",
+          });
+          writer.finish("stop");
+          return;
+        }
+        if ("error" in parsed) {
+          lastError = parsed.error;
+          attempt++;
+          continue;
+        }
+        if (parsed.kind === "text") {
+          const text = parsed.text;
+          if (!streamedDeltas) {
+            writer.writeContentDelta(text);
+          }
+          this.log.info("chat completion stream", {
+            requestId: options.requestId,
+            model: modelId,
+            durationMs: Date.now() - started,
+            kind: "text",
+          });
+          writer.finish("stop");
+          return;
+        }
+        if (tools.length === 0) {
+          const content = parsed.kind === "tool" ? JSON.stringify(parsed) : rawText;
+          writer.writeContentDelta(content);
+          writer.finish("stop");
+          return;
+        }
+        const tc = toOpenAIToolCalls(parsed.name, parsed.arguments);
+        writer.writeToolCalls([tc]);
+        this.log.info("chat completion stream", {
+          requestId: options.requestId,
+          model: modelId,
+          durationMs: Date.now() - started,
+          kind: "tool",
+        });
+        writer.finish("tool_calls");
+        return;
+      }
+
+      writer.writeError(HTTP.apiError(lastError).body);
+    } catch (err) {
+      if (writer) {
+        if (options.signal.aborted) {
+          writer.writeError(HTTP.timeout("Request aborted").body);
+          return;
+        }
+        if (err instanceof ServerError) {
+          writer.writeError({
+            error: {
+              message: err.message,
+              type: err.type,
+              param: null,
+              code: null,
+            },
+          });
+          return;
+        }
+        writer.writeError(HTTP.apiError(err instanceof Error ? err.message : "SDK error").body);
+        return;
+      }
+      throw err;
+    } finally {
+      this.inflight--;
+    }
   }
 }
 
