@@ -1,11 +1,20 @@
-import { type ChildProcess, spawn } from "node:child_process";
+import { type ChildProcess, execSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, beforeAll, describe, expect, it } from "vitest";
 
-const cliPath = fileURLToPath(new URL("./cli.ts", import.meta.url));
+const cliPath = fileURLToPath(new URL("../dist/cli.js", import.meta.url));
+
+// CI runs tests before build, so build the bundled CLI (and core) when dist is missing.
+beforeAll(() => {
+  const coreDist = fileURLToPath(new URL("../../../packages/core/dist/index.js", import.meta.url));
+  if (!fs.existsSync(cliPath) || !fs.existsSync(coreDist)) {
+    const repoRoot = fileURLToPath(new URL("../../..", import.meta.url));
+    execSync("pnpm build", { cwd: repoRoot, stdio: "ignore" });
+  }
+}, 120000);
 const dirs: string[] = [];
 const children: ChildProcess[] = [];
 
@@ -33,7 +42,7 @@ function tempConfig(profile: Record<string, unknown>): { dir: string; configPath
 
 function runCli(args: string[]): Promise<{ code: number | null; stdout: string; stderr: string }> {
   return new Promise((resolve) => {
-    const child = spawn(process.execPath, ["--import", "tsx", cliPath, ...args], {
+    const child = spawn(process.execPath, [cliPath, ...args], {
       env: { ...process.env, GROK_BUILD_API_KEY: "test-key" },
     });
     children.push(child);
