@@ -67,4 +67,12 @@ describe("bugbot round 2 redaction", () => {
     const out = redactString(text);
     expect(out).not.toContain(B64.slice(20));
   });
+  it("redacts escaped secret objects whose strings contain brackets", () => {
+    const prompt =
+      '(tool_calls) [{"function":{"arguments":"{\\"token\\":{\\"v\\":\\"a}b\\",\\"w\\":\\"SECRET2\\"},\\"ok\\":1}"}}]';
+    const out = redactString(prompt);
+    expect(out).not.toContain("SECRET2");
+    expect(out).not.toContain("a}b");
+    expect(out).toContain('\\"ok\\":1');
+  });
 });

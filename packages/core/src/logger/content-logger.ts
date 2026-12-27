@@ -105,28 +105,44 @@ function skipBackslashes(s: string, i: number): number {
 /** Returns the index just past the bracket group starting at start (or end of text). */
 function skipBalanced(s: string, start: number): number {
   let depth = 0;
-  let inString = false;
-  for (let i = start; i < s.length; i++) {
-    const ch = s[i] as string;
-    if (ch === BS) {
-      i = skipBackslashes(s, i);
-      continue;
+  /** Backslashes before the quote that opened the current string; null outside strings. */
+  let stringEscapes: number | null = null;
+  let i = start;
+  while (i < s.length) {
+    let bs = 0;
+    while (s[i] === BS) {
+      bs++;
+      i++;
+    }
+    const ch = s[i];
+    if (ch === undefined) {
+      break;
     }
     if (ch === '"') {
-      inString = !inString;
+      if (stringEscapes === null) {
+        stringEscapes = bs;
+      } else if (bs === stringEscapes) {
+        stringEscapes = null;
+      }
+      i++;
       continue;
     }
-    if (inString) {
+    if (bs > 0) {
+      // Escaped non-quote character.
+      i++;
       continue;
     }
-    if (ch === "{" || ch === "[") {
-      depth++;
-    } else if (ch === "}" || ch === "]") {
-      depth--;
-      if (depth === 0) {
-        return i + 1;
+    if (stringEscapes === null) {
+      if (ch === "{" || ch === "[") {
+        depth++;
+      } else if (ch === "}" || ch === "]") {
+        depth--;
+        if (depth === 0) {
+          return i + 1;
+        }
       }
     }
+    i++;
   }
   return s.length;
 }
@@ -263,7 +279,7 @@ function readGap(value: string, i: number): { len: number; newline: boolean } {
       j++;
       continue;
     }
-    const m = ESCAPED_BREAK.exec(value.slice(j));
+    const m = ESCAPED_BREAK.exec(value.substring(j, j + 66));
     if (m) {
       newline = true;
       j += m[0].length;
