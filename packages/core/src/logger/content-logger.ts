@@ -35,16 +35,22 @@ export class ContentLogger {
       fs.mkdirSync(path.dirname(this.filePath), { recursive: true });
       this.rotateIfNeeded(Buffer.byteLength(line));
       fs.appendFileSync(this.filePath, line, { encoding: "utf8", mode: 0o600 });
-      if (process.platform !== "win32") {
-        // mode only applies when the file is created; tighten pre-existing files too.
-        try {
-          fs.chmodSync(this.filePath, 0o600);
-        } catch {
-          // best effort
-        }
-      }
+      this.tighten(this.filePath);
+      this.tighten(`${this.filePath}.1`);
     } catch (error) {
       this.onError?.(error);
+    }
+  }
+
+  /** mode only applies when a file is created; tighten pre-existing files too (non-Windows). */
+  private tighten(file: string): void {
+    if (process.platform === "win32") {
+      return;
+    }
+    try {
+      fs.chmodSync(file, 0o600);
+    } catch {
+      // best effort (e.g. file does not exist)
     }
   }
 
@@ -77,15 +83,104 @@ export function resolveContentLogPath(
   return path.resolve(value);
 }
 
-const SECRET_KEY =
-  /^(authorization|proxy-authorization|api[-_]?key|x-api-key|token|access[-_]?token|secret|password|cookie|set-cookie)$/i;
+const SECRET_NAMES =
+  "(?:authorization|proxy-authorization|api[-_]?key|x-api-key|access[-_]?token|token|secret|password|cookie|set-cookie)";
+const SECRET_KEY = new RegExp(`^${SECRET_NAMES}$`, "i");
 
 const DATA_URL_HEAD = /data:([a-z0-9.+-]+\/[a-z0-9.+-]+)?(?:;[a-z0-9.+-]+=?[^;,\s]*)*;base64,/gi;
 const BASE64_CHAR = /[A-Za-z0-9+/=_-]/;
 const WRAPPED_BASE64_MIN = 16;
-/data:([a-z0-9.+-]+\/[a-z0-9.+-]+)?((?:;[a-z0-9.+-]+=?[^;,\s]*)*)?;base64,\s*([a-z0-9+/=_\s-]*[a-z0-9+/=_-])?/gi;
 const BEARER = /\b(bearer)\s+[^\s"']+/gi;
 const CURSOR_KEY = /\b(crsr_|key_)[a-z0-9_-]{16,}/gi;
+const ESCAPED_BREAK = /^\\+[rn]/;
+const BS = String.fromCharCode(92);
+
+function skipBackslashes(s: string, i: number): number {
+  while (s[i] === BS) {
+    i++;
+  }
+  return i;
+}
+
+/**
+ * Redacts values of secret-named JSON fields embedded in larger text, at any level of
+ * quote escaping.
+ */
+function redactEmbeddedSecrets(value: string): string {
+  let out = "";
+  let i = 0;
+  while (i < value.length) {
+    const q = value.indexOf('"', i);
+    if (q === -1) {
+      break;
+    }
+    let k = q + 1;
+    const nameStart = k;
+    while (k < value.length && /[A-Za-z_-]/.test(value[k] as string)) {
+      k++;
+    }
+    const name = value.slice(nameStart, k);
+    const afterName = skipBackslashes(value, k);
+    if (!SECRET_KEY.test(name) || value[afterName] !== '"') {
+      out += value.slice(i, q + 1);
+      i = q + 1;
+      continue;
+    }
+    let c = afterName + 1;
+    while (c < value.length && /\s/.test(value[c] as string)) {
+      c++;
+    }
+    if (value[c] !== ":") {
+      out += value.slice(i, q + 1);
+      i = q + 1;
+      continue;
+    }
+    c++;
+    while (c < value.length && /\s/.test(value[c] as string)) {
+      c++;
+    }
+    const valueQuote = skipBackslashes(value, c);
+    if (value[valueQuote] !== '"') {
+      let e = c;
+      while (e < value.length && !/[,}\]\s]/.test(value[e] as string)) {
+        e++;
+      }
+      out += value.slice(i, c) + "[REDACTED]";
+      i = e;
+      continue;
+    }
+    let e = valueQuote + 1;
+    let close = -1;
+    while (e < value.length) {
+      if (value[e] === BS) {
+        const next = skipBackslashes(value, e);
+        if (value[next] === '"') {
+          if (next - e === valueQuote - c) {
+            close = e;
+            break;
+          }
+          e = next + 1;
+          continue;
+        }
+        e = next + 1;
+        continue;
+      }
+      if (value[e] === '"' && valueQuote === c) {
+        close = e;
+        break;
+      }
+      e++;
+    }
+    if (close === -1) {
+      out += value.slice(i, valueQuote + 1) + "[REDACTED]";
+      i = value.length;
+      break;
+    }
+    out += value.slice(i, valueQuote + 1) + "[REDACTED]";
+    i = close;
+  }
+  return out + value.slice(i);
+}
 
 /**
  * Strings may themselves carry JSON (e.g. tool_calls[].function.arguments), so parse
@@ -119,11 +214,38 @@ export function imagePlaceholder(mimeType: string | undefined, bytes: number): s
   return `[image omitted: ${mimeType && mimeType.length > 0 ? mimeType : "unknown"}; ${bytes} bytes]`;
 }
 
-/** Replaces base64 data URLs and credential-looking substrings inside a string. */
+/**
+ * Length of a gap at position i made of whitespace and/or escaped line breaks
+ * (\n, \\n, ...) as they appear inside JSON text.
+ */
+function readGap(value: string, i: number): { len: number; newline: boolean } {
+  let j = i;
+  let newline = false;
+  for (;;) {
+    const c = value[j];
+    if (c !== undefined && /\s/.test(c)) {
+      if (c === "\n" || c === "\r") {
+        newline = true;
+      }
+      j++;
+      continue;
+    }
+    const m = ESCAPED_BREAK.exec(value.slice(j, j + 8));
+    if (m) {
+      newline = true;
+      j += m[0].length;
+      continue;
+    }
+    break;
+  }
+  return { len: j - i, newline };
+}
+
 /**
  * Finds the end of a base64 payload that may be wrapped: whitespace directly after the
- * comma, or line breaks inside the payload, are part of it. Other whitespace ends the
- * payload unless the next whitespace-separated word is a long base64 chunk.
+ * comma, or line breaks (literal or JSON-escaped) inside the payload, are part of it.
+ * A padded payload (ending in "=") is complete. A following "data:" starts a new data URL.
+ * Other whitespace ends the payload unless the next word is a long base64 chunk.
  */
 function scanBase64Payload(value: string, from: number): number {
   let i = from;
@@ -134,20 +256,23 @@ function scanBase64Payload(value: string, from: number): number {
     while (i < value.length && BASE64_CHAR.test(value[i] as string)) {
       i++;
     }
-    let j = i;
-    while (j < value.length && /\s/.test(value[j] as string)) {
-      j++;
-    }
-    if (j === i || j >= value.length) {
+    if (value[i - 1] === "=") {
       return i;
     }
-    const gap = value.slice(i, j);
+    const gap = readGap(value, i);
+    const j = i + gap.len;
+    if (gap.len === 0 || j >= value.length) {
+      return i;
+    }
+    if (/^data:/i.test(value.slice(j, j + 5))) {
+      return i;
+    }
     let k = j;
     while (k < value.length && BASE64_CHAR.test(value[k] as string)) {
       k++;
     }
     const nextLen = k - j;
-    if (nextLen === 0 || (!/[\r\n]/.test(gap) && nextLen < WRAPPED_BASE64_MIN)) {
+    if (nextLen === 0 || (!gap.newline && nextLen < WRAPPED_BASE64_MIN)) {
       return i;
     }
     i = k;
@@ -171,7 +296,9 @@ function redactDataUrls(value: string): string {
 
 /** Replaces base64 data URLs and credential-looking substrings inside a string. */
 export function redactString(value: string): string {
-  return redactDataUrls(value).replace(BEARER, "$1 [REDACTED]").replace(CURSOR_KEY, "[REDACTED]");
+  return redactEmbeddedSecrets(redactDataUrls(value))
+    .replace(BEARER, "$1 [REDACTED]")
+    .replace(CURSOR_KEY, "[REDACTED]");
 }
 
 function isImageUrlPart(value: Record<string, unknown>): boolean {
@@ -233,7 +360,7 @@ function redactImageUrlString(url: string): string {
     const mime = /^data:([^;,]+)/i.exec(url)?.[1];
     return imagePlaceholder(mime, Math.max(0, url.length - url.indexOf(",") - 1));
   }
-  if (!/^data:/i.test(url) && url.length > 256 && /^[A-Za-z0-9+/=_-]+$/.test(url)) {
+  if (!/^data:/i.test(url) && url.length > 256 && /^[A-Za-z0-9+/=\s_-]+$/.test(url)) {
     return imagePlaceholder(undefined, base64ByteLength(url));
   }
   return redactString(url);

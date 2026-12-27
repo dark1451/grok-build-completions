@@ -1,0 +1,51 @@
+import { describe, expect, it } from "vitest";
+import { redactString, sanitizeForContentLog } from "../logger/content-logger.js";
+
+const B64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk";
+
+describe("bugbot round 2 redaction", () => {
+  it("redacts secrets embedded in prompt-like text, including escaped JSON", () => {
+    const prompt =
+      '[ASSISTANT]\n(tool_calls) [{"function":{"name":"login","arguments":"{\\"user\\":\\"a\\",\\"password\\":\\"hunter2\\"}"}}]\n';
+    const out = redactString(prompt);
+    expect(out).not.toContain("hunter2");
+    expect(out).toContain('\\"user\\":\\"a\\"');
+    const deeper = 'x {"arguments":"{\\\\"api_key\\\\":\\\\"sk-123\\\\"}"} y';
+    expect(redactString(deeper)).not.toContain("sk-123");
+    const fenced = '```json\n{"token": "abc123", "ok": true}\n```';
+    const f = redactString(fenced);
+    expect(f).not.toContain("abc123");
+    expect(f).toContain('"ok": true');
+  });
+
+  it("keeps non-secret fields and plain quoted words intact", () => {
+    expect(redactString('{"user":"a"}')).toBe('{"user":"a"}');
+    expect(redactString('say "password" please')).toBe('say "password" please');
+  });
+
+  it("redacts two data URLs separated by a newline independently", () => {
+    const out = redactString(`data:image/png;base64,${B64}\ndata:image/jpeg;base64,${B64}QQ`);
+    expect(out).not.toContain("iVBOR");
+    expect(out.match(/\[image omitted/g)?.length).toBe(2);
+    expect(out).toContain("image/jpeg");
+  });
+
+  it("redacts data URLs wrapped with JSON-escaped line breaks", () => {
+    const text = `x data:image/png;base64,${B64.slice(0, 20)}\\n${B64.slice(20)}\\nnext`;
+    const out = redactString(text);
+    expect(out).not.toContain(B64.slice(0, 20));
+    expect(out).not.toContain(B64.slice(20));
+  });
+
+  it("does not swallow the next line after a padded data URL", () => {
+    const out = redactString("data:image/png;base64,iVBORw0KGgo=\nAvailable tools follow");
+    expect(out).toContain("\nAvailable tools follow");
+  });
+
+  it("sanitizes objects containing embedded secrets", () => {
+    const out = JSON.stringify(
+      sanitizeForContentLog({ sdkPrompt: 'text {"password":"hunter2"} end' }),
+    );
+    expect(out).not.toContain("hunter2");
+  });
+});
