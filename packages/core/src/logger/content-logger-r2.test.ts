@@ -75,4 +75,31 @@ describe("bugbot round 2 redaction", () => {
     expect(out).not.toContain("a}b");
     expect(out).toContain('\\"ok\\":1');
   });
+  it("redacts compound secret field names", () => {
+    const out = JSON.stringify(
+      sanitizeForContentLog({
+        refresh_token: "r1",
+        client_secret: "c1",
+        private_key: "p1",
+        nested: { id_token: "i1" },
+      }),
+    );
+    for (const s of ["r1", "c1", "p1", "i1"]) expect(out).not.toContain(s);
+    expect(redactString('x {"refresh_token": "r2"} y')).not.toContain("r2");
+  });
+
+  it("ends a secret value that finishes with an escaped backslash at its closing quote", () => {
+    const bs = String.fromCharCode(92);
+    const text = '{"password": "abc' + bs + bs + '", "keep": "visible"}';
+    const out = redactString("prefix " + text + " suffix");
+    expect(out).not.toContain("abc");
+    expect(out).toContain('"keep": "visible"');
+    expect(out).toContain("suffix");
+  });
+
+  it("redacts a short final chunk of a space-wrapped data URL", () => {
+    const out = redactString(`"data:image/png;base64,${B64} abc" next`);
+    expect(out).not.toContain("abc");
+    expect(out).toContain("next");
+  });
 });

@@ -38,7 +38,11 @@ export class ContentLogger {
       this.tighten(this.filePath);
       this.tighten(`${this.filePath}.1`);
     } catch (error) {
-      this.onError?.(error);
+      try {
+        this.onError?.(error);
+      } catch {
+        // reporting a logging failure must not fail the request
+      }
     }
   }
 
@@ -64,8 +68,32 @@ export class ContentLogger {
     if (size === 0 || size + incomingBytes <= this.maxBytes) {
       return;
     }
-    fs.rmSync(`${this.filePath}.1`, { force: true });
-    fs.renameSync(this.filePath, `${this.filePath}.1`);
+    const rotated = `${this.filePath}.1`;
+    const stash = `${this.filePath}.1.rotating`;
+    let stashed = false;
+    try {
+      try {
+        fs.rmSync(stash, { force: true });
+        fs.renameSync(rotated, stash);
+        stashed = true;
+      } catch {
+        // no previous backup
+      }
+      fs.renameSync(this.filePath, rotated);
+      if (stashed) {
+        fs.rmSync(stash, { force: true });
+      }
+    } catch {
+      // Rotation failed: restore the previous backup if needed and keep appending
+      // to the current file so this record is not dropped.
+      if (stashed && !fs.existsSync(rotated)) {
+        try {
+          fs.renameSync(stash, rotated);
+        } catch {
+          // best effort
+        }
+      }
+    }
   }
 }
 
@@ -85,7 +113,11 @@ export function resolveContentLogPath(
 
 const SECRET_NAMES =
   "(?:authorization|proxy-authorization|api[-_]?key|x-api-key|access[-_]?token|token|secret|password|cookie|set-cookie)";
-const SECRET_KEY = new RegExp(`^${SECRET_NAMES}$`, "i");
+// Also compound names such as refresh_token, client_secret, private_key, accessToken.
+const SECRET_KEY = new RegExp(
+  `^(?:${SECRET_NAMES}|.*(?:token|secret|passw(?:or)?d|api[-_]?key|private[-_]?key|credential)s?)$`,
+  "i",
+);
 
 const DATA_URL_HEAD = /data:([a-z0-9.+-]+\/[a-z0-9.+-]+)?(?:;[a-z0-9.+-]+=?[^;,\s]*)*;base64,/gi;
 const BASE64_CHAR = /[A-Za-z0-9+/=_-]/;
@@ -94,6 +126,14 @@ const BEARER = /\b(bearer)\s+[^\s"']+/gi;
 const CURSOR_KEY = /\b(crsr_|key_)[a-z0-9_-]{16,}/gi;
 const ESCAPED_BREAK = /^\\+[rn]/;
 const BS = String.fromCharCode(92);
+
+/**
+ * A quote closes a string when the backslashes before it, minus those that belong to
+ * the (escaped) delimiter itself, are even: a trailing escaped backslash does not escape it.
+ */
+function closesString(backslashes: number, delimiterBackslashes: number): boolean {
+  return backslashes >= delimiterBackslashes && (backslashes - delimiterBackslashes) % 2 === 0;
+}
 
 function skipBackslashes(s: string, i: number): number {
   while (s[i] === BS) {
@@ -204,7 +244,7 @@ function redactEmbeddedSecrets(value: string): string {
       if (value[e] === BS) {
         const next = skipBackslashes(value, e);
         if (value[next] === '"') {
-          if (next - e === valueQuote - c) {
+          if (closesString(next - e, valueQuote - c)) {
             close = e;
             break;
           }
@@ -321,7 +361,14 @@ function scanBase64Payload(value: string, from: number): number {
       k++;
     }
     const nextLen = k - j;
-    if (nextLen === 0 || (!gap.newline && nextLen < WRAPPED_BASE64_MIN)) {
+    const after = value[k];
+    const tailAtBoundary = after === undefined || /["',}\])\s]/.test(after);
+    if (
+      nextLen === 0 ||
+      (!gap.newline &&
+        nextLen < WRAPPED_BASE64_MIN &&
+        !(tailAtBoundary && i - from >= WRAPPED_BASE64_MIN))
+    ) {
       return i;
     }
     i = k;

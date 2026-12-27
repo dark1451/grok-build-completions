@@ -146,6 +146,16 @@ describe("content log redaction", () => {
   });
 });
 
+it("does not throw when the error callback itself throws", () => {
+  const dir = tempDir();
+  const logger = new ContentLogger(dir, {
+    onError: () => {
+      throw new Error("callback failed");
+    },
+  });
+  expect(() => logger.write({ a: 1 })).not.toThrow();
+});
+
 describe("content log via HTTP", () => {
   it("is off by default and writes no file", async () => {
     const port = 48_300 + Math.floor(Math.random() * 100);
