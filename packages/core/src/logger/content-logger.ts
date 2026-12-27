@@ -35,6 +35,14 @@ export class ContentLogger {
       fs.mkdirSync(path.dirname(this.filePath), { recursive: true });
       this.rotateIfNeeded(Buffer.byteLength(line));
       fs.appendFileSync(this.filePath, line, { encoding: "utf8", mode: 0o600 });
+      if (process.platform !== "win32") {
+        // mode only applies when the file is created; tighten pre-existing files too.
+        try {
+          fs.chmodSync(this.filePath, 0o600);
+        } catch {
+          // best effort
+        }
+      }
     } catch (error) {
       this.onError?.(error);
     }
@@ -72,10 +80,31 @@ export function resolveContentLogPath(
 const SECRET_KEY =
   /^(authorization|proxy-authorization|api[-_]?key|x-api-key|token|access[-_]?token|secret|password|cookie|set-cookie)$/i;
 
-const DATA_URL =
-  /data:([a-z0-9.+-]+\/[a-z0-9.+-]+)?((?:;[a-z0-9.+-]+=?[^;,\s]*)*)?;base64,([a-z0-9+/=_-]*)/gi;
-const BEARER = /\b(bearer)\s+[a-z0-9._~+/=-]+/gi;
+const DATA_URL_HEAD = /data:([a-z0-9.+-]+\/[a-z0-9.+-]+)?(?:;[a-z0-9.+-]+=?[^;,\s]*)*;base64,/gi;
+const BASE64_CHAR = /[A-Za-z0-9+/=_-]/;
+const WRAPPED_BASE64_MIN = 16;
+/data:([a-z0-9.+-]+\/[a-z0-9.+-]+)?((?:;[a-z0-9.+-]+=?[^;,\s]*)*)?;base64,\s*([a-z0-9+/=_\s-]*[a-z0-9+/=_-])?/gi;
+const BEARER = /\b(bearer)\s+[^\s"']+/gi;
 const CURSOR_KEY = /\b(crsr_|key_)[a-z0-9_-]{16,}/gi;
+
+/**
+ * Strings may themselves carry JSON (e.g. tool_calls[].function.arguments), so parse
+ * JSON-looking strings and redact secret-named keys inside them too.
+ */
+function sanitizeString(value: string, depth: number): string {
+  const trimmed = value.trim();
+  if (depth < 32 && (trimmed.startsWith("{") || trimmed.startsWith("["))) {
+    try {
+      const parsed = JSON.parse(trimmed) as unknown;
+      if (parsed && typeof parsed === "object") {
+        return JSON.stringify(sanitizeForContentLog(parsed, depth + 1));
+      }
+    } catch {
+      // not JSON; fall through to text redaction
+    }
+  }
+  return redactString(value);
+}
 
 export function base64ByteLength(b64: string): number {
   const clean = b64.replace(/[^A-Za-z0-9+/=_-]/g, "");
@@ -91,13 +120,58 @@ export function imagePlaceholder(mimeType: string | undefined, bytes: number): s
 }
 
 /** Replaces base64 data URLs and credential-looking substrings inside a string. */
+/**
+ * Finds the end of a base64 payload that may be wrapped: whitespace directly after the
+ * comma, or line breaks inside the payload, are part of it. Other whitespace ends the
+ * payload unless the next whitespace-separated word is a long base64 chunk.
+ */
+function scanBase64Payload(value: string, from: number): number {
+  let i = from;
+  while (i < value.length && /\s/.test(value[i] as string)) {
+    i++;
+  }
+  for (;;) {
+    while (i < value.length && BASE64_CHAR.test(value[i] as string)) {
+      i++;
+    }
+    let j = i;
+    while (j < value.length && /\s/.test(value[j] as string)) {
+      j++;
+    }
+    if (j === i || j >= value.length) {
+      return i;
+    }
+    const gap = value.slice(i, j);
+    let k = j;
+    while (k < value.length && BASE64_CHAR.test(value[k] as string)) {
+      k++;
+    }
+    const nextLen = k - j;
+    if (nextLen === 0 || (!/[\r\n]/.test(gap) && nextLen < WRAPPED_BASE64_MIN)) {
+      return i;
+    }
+    i = k;
+  }
+}
+
+function redactDataUrls(value: string): string {
+  let out = "";
+  let last = 0;
+  DATA_URL_HEAD.lastIndex = 0;
+  for (let m = DATA_URL_HEAD.exec(value); m; m = DATA_URL_HEAD.exec(value)) {
+    const payloadStart = m.index + m[0].length;
+    const payloadEnd = scanBase64Payload(value, payloadStart);
+    out += value.slice(last, m.index);
+    out += imagePlaceholder(m[1], base64ByteLength(value.slice(payloadStart, payloadEnd)));
+    last = payloadEnd;
+    DATA_URL_HEAD.lastIndex = payloadEnd;
+  }
+  return out + value.slice(last);
+}
+
+/** Replaces base64 data URLs and credential-looking substrings inside a string. */
 export function redactString(value: string): string {
-  return value
-    .replace(DATA_URL, (_m, mime: string | undefined, _params: string | undefined, data: string) =>
-      imagePlaceholder(mime, base64ByteLength(data)),
-    )
-    .replace(BEARER, "$1 [REDACTED]")
-    .replace(CURSOR_KEY, "[REDACTED]");
+  return redactDataUrls(value).replace(BEARER, "$1 [REDACTED]").replace(CURSOR_KEY, "[REDACTED]");
 }
 
 function isImageUrlPart(value: Record<string, unknown>): boolean {
@@ -110,7 +184,7 @@ export function sanitizeForContentLog(value: unknown, depth = 0): unknown {
     return "[truncated: too deep]";
   }
   if (typeof value === "string") {
-    return redactString(value);
+    return sanitizeString(value, depth);
   }
   if (value === null || typeof value !== "object") {
     return value;

@@ -9,6 +9,7 @@ import {
   ContentLogger,
   redactString,
   resolveContentLogPath,
+  sanitizeForContentLog,
 } from "../logger/content-logger.js";
 import { TokenStore } from "../tokens/store.js";
 import { createHttpServer } from "./http-server.js";
@@ -97,6 +98,34 @@ describe("content log redaction", () => {
       "Authorization: Bearer [REDACTED]",
     );
     expect(redactString("key crsr_abcdefghijklmnopqrstuvwxyz")).toBe("key [REDACTED]");
+  });
+
+  it("redacts base64 data URLs that contain whitespace or line breaks", () => {
+    const wrapped = `data:image/png;base64, ${PNG_B64.slice(0, 20)}\n${PNG_B64.slice(20, 40)}\r\n${PNG_B64.slice(40)}`;
+    const out = redactString(`before ${wrapped} after`);
+    expect(out).not.toContain(PNG_B64.slice(0, 20));
+    expect(out).not.toContain(PNG_B64.slice(40));
+    expect(out).toContain("[image omitted: image/png;");
+    expect(out.startsWith("before ")).toBe(true);
+    expect(out.endsWith(" after")).toBe(true);
+  });
+
+  it("redacts bearer tokens that contain characters outside the base64url set", () => {
+    expect(redactString("sent Bearer abc:def!ghi#jkl end")).toBe("sent Bearer [REDACTED] end");
+  });
+
+  it("redacts secret-named fields inside JSON strings such as tool call arguments", () => {
+    const out = sanitizeForContentLog({
+      tool_calls: [
+        {
+          function: { name: "login", arguments: '{"user":"a","password":"hunter2","api_key":"k"}' },
+        },
+      ],
+    }) as { tool_calls: Array<{ function: { arguments: string } }> };
+    const args = out.tool_calls[0]?.function.arguments ?? "";
+    expect(args).not.toContain("hunter2");
+    expect(args).not.toContain('"k"');
+    expect(args).toContain('"user":"a"');
   });
 
   it("resolves off / default / explicit paths", () => {
