@@ -90,3 +90,43 @@ describe("gbc token create", () => {
     expect(months).toBeLessThan(13);
   });
 });
+
+describe("gbc start --allowed-models", () => {
+  it("refuses to start when the default model is not in the config allowedModels", async () => {
+    const { configPath } = tempConfig({
+      port: 47831,
+      model: "grok-4.7",
+      allowedModels: ["composer-*"],
+    });
+    await runCli(["token", "create", "--config", configPath]);
+    const res = await runCli(["start", "--config", configPath]);
+    expect(res.code).toBe(1);
+    expect(res.stderr).toContain('Default model "grok-4.7" is not in allowedModels (composer-*)');
+  });
+
+  it("lets --allowed-models override the config list", async () => {
+    const { configPath } = tempConfig({
+      port: 47831,
+      model: "grok-4.7",
+      allowedModels: ["grok-*"],
+    });
+    await runCli(["token", "create", "--config", configPath]);
+    const res = await runCli(["start", "--config", configPath, "--allowed-models", "composer-*"]);
+    expect(res.code).toBe(1);
+    expect(res.stderr).toContain('Default model "grok-4.7" is not in allowedModels (composer-*)');
+  });
+
+  it("rejects a malformed --allowed-models value instead of allowing all", async () => {
+    const { configPath } = tempConfig({
+      port: 47831,
+      model: "grok-4.7",
+      allowedModels: ["grok-*"],
+    });
+    await runCli(["token", "create", "--config", configPath]);
+    for (const value of [",", " , ", "   "]) {
+      const res = await runCli(["start", "--config", configPath, "--allowed-models", value]);
+      expect(res.code).toBe(1);
+      expect(res.stderr).toContain("Invalid --allowed-models value");
+    }
+  });
+});

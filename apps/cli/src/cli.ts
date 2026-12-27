@@ -36,13 +36,33 @@ async function main(): Promise<void> {
     .option("--model <model>")
     .option("--log-level <level>")
     .option("--config <path>")
+    .option(
+      "--allowed-models <list>",
+      "comma-separated model ids or *-globs to allow (empty allows all)",
+    )
     .action(async (opts) => {
+      let allowedModels: string[] | undefined;
+      if (opts.allowedModels !== undefined) {
+        const raw = String(opts.allowedModels);
+        allowedModels = raw
+          .split(",")
+          .map((s) => s.trim())
+          .filter((s) => s.length > 0);
+        // Only an explicitly empty value clears the list; a value like "," must not silently allow all.
+        if (allowedModels.length === 0 && raw !== "") {
+          console.error(
+            `Invalid --allowed-models value: ${JSON.stringify(raw)} (use a comma-separated list, or "" to allow all)`,
+          );
+          process.exit(1);
+        }
+      }
       const overrides: StartOverrides = {
         host: opts.host,
         port: opts.port ? Number(opts.port) : undefined,
         model: opts.model,
         logLevel: opts.logLevel,
         configPath: opts.config,
+        allowedModels,
       };
       try {
         const prep = prepareStart(overrides);

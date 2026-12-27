@@ -27,6 +27,7 @@ const profileSchema = z
     poolSize: z.number().int().min(0).optional(),
     tokenDefaultExpiry: z.enum(["3m", "6m", "12m", "never"]).optional(),
     stateDir: z.string().optional(),
+    allowedModels: z.array(z.string().min(1)).optional(),
   })
   .strict();
 
@@ -65,6 +66,7 @@ export function loadDefaultProfile(overrides: StartOverrides = {}): ResolvedProf
     port: overrides.port ?? base.port,
     model: overrides.model ?? base.model,
     logLevel: overrides.logLevel ?? base.logLevel,
+    allowedModels: overrides.allowedModels ?? base.allowedModels,
   };
 }
 

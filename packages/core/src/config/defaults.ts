@@ -69,6 +69,7 @@ export function resolveProfile(
     tokenEnv: profileName === BUILTIN_DEFAULT_PROFILE ? (p.tokenEnv ?? "GBC_TOKEN") : p.tokenEnv,
     runtime: p.runtime ?? DEFAULT_PROFILE_VALUES.runtime,
     modelMap: p.modelMap ?? {},
+    allowedModels: p.allowedModels ?? [],
     requestTimeoutMs: p.requestTimeoutMs ?? DEFAULT_PROFILE_VALUES.requestTimeoutMs,
     modelsTimeoutMs: p.modelsTimeoutMs ?? DEFAULT_PROFILE_VALUES.modelsTimeoutMs,
     maxRepairRetries: p.maxRepairRetries ?? DEFAULT_PROFILE_VALUES.maxRepairRetries,
