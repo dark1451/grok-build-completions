@@ -102,6 +102,35 @@ function skipBackslashes(s: string, i: number): number {
   return i;
 }
 
+/** Returns the index just past the bracket group starting at start (or end of text). */
+function skipBalanced(s: string, start: number): number {
+  let depth = 0;
+  let inString = false;
+  for (let i = start; i < s.length; i++) {
+    const ch = s[i] as string;
+    if (ch === BS) {
+      i = skipBackslashes(s, i);
+      continue;
+    }
+    if (ch === '"') {
+      inString = !inString;
+      continue;
+    }
+    if (inString) {
+      continue;
+    }
+    if (ch === "{" || ch === "[") {
+      depth++;
+    } else if (ch === "}" || ch === "]") {
+      depth--;
+      if (depth === 0) {
+        return i + 1;
+      }
+    }
+  }
+  return s.length;
+}
+
 /**
  * Redacts values of secret-named JSON fields embedded in larger text, at any level of
  * quote escaping.
@@ -142,8 +171,12 @@ function redactEmbeddedSecrets(value: string): string {
     const valueQuote = skipBackslashes(value, c);
     if (value[valueQuote] !== '"') {
       let e = c;
-      while (e < value.length && !/[,}\]\s]/.test(value[e] as string)) {
-        e++;
+      if (value[c] === "{" || value[c] === "[") {
+        e = skipBalanced(value, c);
+      } else {
+        while (e < value.length && !/[,}\]\s]/.test(value[e] as string)) {
+          e++;
+        }
       }
       out += value.slice(i, c) + "[REDACTED]";
       i = e;
@@ -230,7 +263,7 @@ function readGap(value: string, i: number): { len: number; newline: boolean } {
       j++;
       continue;
     }
-    const m = ESCAPED_BREAK.exec(value.slice(j, j + 8));
+    const m = ESCAPED_BREAK.exec(value.slice(j));
     if (m) {
       newline = true;
       j += m[0].length;

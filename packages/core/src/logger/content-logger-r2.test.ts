@@ -48,4 +48,23 @@ describe("bugbot round 2 redaction", () => {
     );
     expect(out).not.toContain("hunter2");
   });
+  it("redacts object and array values of embedded secret fields", () => {
+    const a = redactString('before {"token": {"value": "abc123", "n": 1}, "ok": true} after');
+    expect(a).not.toContain("abc123");
+    expect(a).toContain('"ok": true');
+    expect(a).toContain("after");
+    const b = redactString('x {"password": ["p1", {"q": "p2"}], "user": "u"} y');
+    expect(b).not.toContain("p1");
+    expect(b).not.toContain("p2");
+    expect(b).toContain('"user": "u"');
+  });
+
+  it("treats deeply escaped line breaks as wraps", () => {
+    const bs = "\\\\";
+    const text =
+      `x data:image/png;base64,${B64.slice(0, 20)}${bs}${bs}${bs}${bs}${bs}n${B64.slice(20)}` +
+      "\nend";
+    const out = redactString(text);
+    expect(out).not.toContain(B64.slice(20));
+  });
 });
