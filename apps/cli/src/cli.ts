@@ -36,6 +36,10 @@ async function main(): Promise<void> {
     .option("--model <model>")
     .option("--log-level <level>")
     .option("--config <path>")
+    .option(
+      "--allowed-models <list>",
+      "comma-separated model ids or *-globs to allow (empty allows all)",
+    )
     .action(async (opts) => {
       const overrides: StartOverrides = {
         host: opts.host,
@@ -43,6 +47,13 @@ async function main(): Promise<void> {
         model: opts.model,
         logLevel: opts.logLevel,
         configPath: opts.config,
+        allowedModels:
+          opts.allowedModels === undefined
+            ? undefined
+            : String(opts.allowedModels)
+                .split(",")
+                .map((s) => s.trim())
+                .filter((s) => s.length > 0),
       };
       try {
         const prep = prepareStart(overrides);
