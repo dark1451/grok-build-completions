@@ -35,6 +35,10 @@ async function main(): Promise<void> {
     .option("--port <port>")
     .option("--model <model>")
     .option("--log-level <level>")
+    .option(
+      "--log-content [file]",
+      "Write request/response content to a JSONL file (default: <stateDir>/request-content.jsonl)",
+    )
     .option("--config <path>")
     .action(async (opts) => {
       const overrides: StartOverrides = {
@@ -42,6 +46,12 @@ async function main(): Promise<void> {
         port: opts.port ? Number(opts.port) : undefined,
         model: opts.model,
         logLevel: opts.logLevel,
+        logContent:
+          opts.logContent === undefined
+            ? undefined
+            : opts.logContent === true
+              ? true
+              : String(opts.logContent),
         configPath: opts.config,
       };
       try {

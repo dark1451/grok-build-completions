@@ -107,6 +107,41 @@ MVP는 `default` 프로필만 사용합니다. 호스트·포트 등은 `gbc sta
 | `gbc models`                                | SDK 모델 목록           |
 | `gbc token create/list/rotate/revoke/prune` | 접근 토큰 관리          |
 
+## 요청·응답 내용 기록 (선택)
+
+기본값은 **꺼짐**입니다. 켜면 `/v1/chat/completions` 요청마다 요청 내용과 모델 응답을 별도 JSONL 파일(한 줄에 요청 하나)로 남깁니다. 모델이 도구 호출 대신 글로 답하는 경우처럼 원인을 확인할 때 씁니다.
+
+켜는 방법:
+
+- `gbc start --log-content` : 프로필 state 폴더의 `request-content.jsonl`에 기록
+- `gbc start --log-content <파일 경로>` : 지정한 파일에 기록
+- 설정 파일 프로필의 `logContent`: `true`(state 폴더 기본 파일) 또는 파일 경로 문자열. `--log-content`를 주면 설정 파일 값보다 우선합니다.
+
+```json
+{
+  "defaultProfile": "default",
+  "profiles": {
+    "default": {
+      "logContent": "D:\\development\\data\\grok-build-completions\\request-content.jsonl"
+    }
+  }
+}
+```
+
+Windows에서는 `D:\development\data\grok-build-completions\` 아래를 권장합니다.
+
+한 줄에 들어가는 내용:
+
+- `requestId`: 일반 로그의 `chat completion` 줄과 같은 요청 ID, `stream`, `requestedModel`, 실제 실행한 `model`
+- `messages`: 들어온 메시지(role, content, tool_call_id, tool_calls 등)
+- `tools`: 클라이언트가 보낸 도구의 name, description, parameters
+- `attempts`: SDK에 실제로 보낸 프롬프트 `sdkPrompt`(gbc가 붙이는 도구 설명과 출력 형식 지시 포함), 첨부 이미지 `sdkImages`(mimeType, bytes), 모델 원문 `rawOutput`, 해석 결과 `parsed`, 실패 사유 `error`, 재시도 여부 `repair`
+- `result`: 클라이언트에 돌려준 최종 결과(text 또는 tool_calls) 또는 오류
+
+가리는 내용: 이미지 데이터(base64)는 `[image omitted: <mime>; <bytes> bytes]`로 바꿉니다. `Authorization` 헤더와 접근 토큰·API 키는 기록하지 않으며, 본문 안에 `Bearer ...` 형태나 키처럼 보이는 문자열이 있으면 `[REDACTED]`로 바꿉니다. 그래도 대화 내용 자체는 그대로 남으므로 확인이 끝나면 끄고 파일을 지우세요.
+
+파일 크기가 20MB를 넘으면 `<파일>.1`로 한 번 옮기고 새 파일에 이어 씁니다(이전 `.1`은 덮어씀).
+
 ## 개발
 
 ```bash

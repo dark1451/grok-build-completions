@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { z } from "zod";
+import { resolveContentLogPath } from "../logger/content-logger.js";
 import { ensureDataDir, getDataDir, getDefaultConfigPath } from "../paths/platform-paths.js";
 import type { AppConfigFile, ResolvedProfile, StartOverrides } from "../types/profile.js";
 import { BUILTIN_DEFAULT_PROFILE, defaultConfigFile, resolveProfile } from "./defaults.js";
@@ -11,6 +12,7 @@ const profileSchema = z
     port: z.number().int().positive().optional(),
     model: z.string().optional(),
     logLevel: z.enum(["debug", "info", "warn", "error"]).optional(),
+    logContent: z.union([z.boolean(), z.string().min(1)]).optional(),
     apiKeyEnv: z.string().optional(),
     tokenEnv: z.string().optional(),
     runtime: z.enum(["local", "cloud"]).optional(),
@@ -65,6 +67,10 @@ export function loadDefaultProfile(overrides: StartOverrides = {}): ResolvedProf
     port: overrides.port ?? base.port,
     model: overrides.model ?? base.model,
     logLevel: overrides.logLevel ?? base.logLevel,
+    logContentPath:
+      overrides.logContent !== undefined
+        ? resolveContentLogPath(overrides.logContent, base.stateDir)
+        : base.logContentPath,
   };
 }
 

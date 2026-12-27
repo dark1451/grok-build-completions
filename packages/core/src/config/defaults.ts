@@ -1,4 +1,5 @@
 import path from "node:path";
+import { resolveContentLogPath } from "../logger/content-logger.js";
 import { defaultStateDir, getDataDir, getDefaultConfigPath } from "../paths/platform-paths.js";
 import type { AppConfigFile, ProfileConfig, ResolvedProfile } from "../types/profile.js";
 
@@ -65,6 +66,7 @@ export function resolveProfile(
     port: p.port ?? DEFAULT_PROFILE_VALUES.port,
     model: p.model ?? DEFAULT_PROFILE_VALUES.model,
     logLevel: p.logLevel ?? DEFAULT_PROFILE_VALUES.logLevel,
+    logContentPath: resolveContentLogPath(p.logContent, stateDir),
     apiKeyEnv: p.apiKeyEnv ?? DEFAULT_PROFILE_VALUES.apiKeyEnv,
     tokenEnv: profileName === BUILTIN_DEFAULT_PROFILE ? (p.tokenEnv ?? "GBC_TOKEN") : p.tokenEnv,
     runtime: p.runtime ?? DEFAULT_PROFILE_VALUES.runtime,
