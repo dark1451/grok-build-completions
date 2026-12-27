@@ -115,4 +115,18 @@ describe("gbc start --allowed-models", () => {
     expect(res.code).toBe(1);
     expect(res.stderr).toContain('Default model "grok-4.7" is not in allowedModels (composer-*)');
   });
+
+  it("rejects a malformed --allowed-models value instead of allowing all", async () => {
+    const { configPath } = tempConfig({
+      port: 47831,
+      model: "grok-4.7",
+      allowedModels: ["grok-*"],
+    });
+    await runCli(["token", "create", "--config", configPath]);
+    for (const value of [",", " , ", "   "]) {
+      const res = await runCli(["start", "--config", configPath, "--allowed-models", value]);
+      expect(res.code).toBe(1);
+      expect(res.stderr).toContain("Invalid --allowed-models value");
+    }
+  });
 });

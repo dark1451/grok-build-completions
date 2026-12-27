@@ -41,19 +41,28 @@ async function main(): Promise<void> {
       "comma-separated model ids or *-globs to allow (empty allows all)",
     )
     .action(async (opts) => {
+      let allowedModels: string[] | undefined;
+      if (opts.allowedModels !== undefined) {
+        const raw = String(opts.allowedModels);
+        allowedModels = raw
+          .split(",")
+          .map((s) => s.trim())
+          .filter((s) => s.length > 0);
+        // Only an explicitly empty value clears the list; a value like "," must not silently allow all.
+        if (allowedModels.length === 0 && raw !== "") {
+          console.error(
+            `Invalid --allowed-models value: ${JSON.stringify(raw)} (use a comma-separated list, or "" to allow all)`,
+          );
+          process.exit(1);
+        }
+      }
       const overrides: StartOverrides = {
         host: opts.host,
         port: opts.port ? Number(opts.port) : undefined,
         model: opts.model,
         logLevel: opts.logLevel,
         configPath: opts.config,
-        allowedModels:
-          opts.allowedModels === undefined
-            ? undefined
-            : String(opts.allowedModels)
-                .split(",")
-                .map((s) => s.trim())
-                .filter((s) => s.length > 0),
+        allowedModels,
       };
       try {
         const prep = prepareStart(overrides);
