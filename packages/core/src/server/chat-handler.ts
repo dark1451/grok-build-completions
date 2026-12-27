@@ -3,6 +3,7 @@ import type { ServerResponse } from "node:http";
 import { scanToolEnvelope } from "../adapter/json-text-stream.js";
 import type { SdkAdapter } from "../adapter/types.js";
 import { resolveModelId } from "../adapter/types.js";
+import { isModelAllowed, modelNotAllowedMessage } from "../config/model-allowlist.js";
 import type { ContentLogger } from "../logger/content-logger.js";
 import type { JsonLogger } from "../logger/json-logger.js";
 import { HTTP } from "../openai/errors.js";
@@ -123,6 +124,17 @@ function toolSummary(tools: ToolDefinition[]): Array<Record<string, unknown>> {
 export class ChatHandler {
   private inflight = 0;
 
+  /**
+   * The allowlist is checked against the name the client asked for (or the default
+   * model when the request has none), before modelMap rewrites it.
+   */
+  private assertModelAllowed(body: ChatCompletionRequest): void {
+    const requested = body.model ?? this.profile.model;
+    if (!isModelAllowed(requested, this.profile.allowedModels)) {
+      throw new ServerError(400, "invalid_request_error", modelNotAllowedMessage(requested));
+    }
+  }
+
   constructor(
     private readonly profile: ResolvedProfile,
     private readonly adapter: SdkAdapter,
@@ -175,6 +187,7 @@ export class ChatHandler {
     body: ChatCompletionRequest,
     options: { requestId: string; signal: AbortSignal },
   ): Promise<ChatCompletionJSON> {
+    this.assertModelAllowed(body);
     const tools = body.tools ?? [];
     const toolsJson = tools.length > 0 ? JSON.stringify(tools) : null;
     validateImagesInMessages(body.messages);
@@ -321,6 +334,7 @@ export class ChatHandler {
     let writer: SseStreamWriter | undefined;
     let trace: ContentTrace | null = null;
     try {
+      this.assertModelAllowed(body);
       const tools = body.tools ?? [];
       const toolsJson = tools.length > 0 ? JSON.stringify(tools) : null;
       validateImagesInMessages(body.messages);

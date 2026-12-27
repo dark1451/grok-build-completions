@@ -2,6 +2,7 @@ import http from "node:http";
 import type { AddressInfo } from "node:net";
 import type { SdkAdapter } from "../adapter/types.js";
 import { readApiKey } from "../config/load-config.js";
+import { isModelAllowed } from "../config/model-allowlist.js";
 import { ContentLogger } from "../logger/content-logger.js";
 import { JsonLogger } from "../logger/json-logger.js";
 import { HTTP, type OpenAIErrorBody } from "../openai/errors.js";
@@ -124,9 +125,10 @@ async function handleModels(
       controller.signal.throwIfAborted();
       ctx.modelsCache.set(models);
     }
+    const allowed = models.filter((m) => isModelAllowed(m.id, ctx.profile.allowedModels));
     sendJson(res, 200, {
       object: "list",
-      data: models.map((m) => ({ id: m.id, object: "model", created: 0, owned_by: "gbc" })),
+      data: allowed.map((m) => ({ id: m.id, object: "model", created: 0, owned_by: "gbc" })),
     });
   } catch {
     if (controller.signal.aborted) {

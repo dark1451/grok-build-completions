@@ -16,6 +16,7 @@ export interface ProfileConfig {
   tokenEnv?: string;
   runtime?: "local" | "cloud";
   modelMap?: Record<string, ModelMapEntry>;
+  allowedModels?: string[];
   requestTimeoutMs?: number;
   modelsTimeoutMs?: number;
   maxRepairRetries?: number;
@@ -47,6 +48,8 @@ export interface ResolvedProfile {
   tokenEnv: string | undefined;
   runtime: "local" | "cloud";
   modelMap: Record<string, ModelMapEntry>;
+  /** Empty means every model is allowed. */
+  allowedModels: string[];
   requestTimeoutMs: number;
   modelsTimeoutMs: number;
   maxRepairRetries: number;
@@ -66,4 +69,5 @@ export interface StartOverrides {
   /** `true` = default file in the state dir, string = file path. */
   logContent?: boolean | string;
   configPath?: string;
+  allowedModels?: string[];
 }
