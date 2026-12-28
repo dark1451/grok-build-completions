@@ -1,7 +1,10 @@
 import crypto from "node:crypto";
 import type { ServerResponse } from "node:http";
 import type { OpenAIErrorBody } from "../openai/errors.js";
+import { type OpenAIChatUsage, toOpenAIChatUsage } from "../openai/usage.js";
 import type { ChatCompletionJSON } from "./chat-handler.js";
+
+export const SYSTEM_FINGERPRINT = "fp_gbc";
 
 const SSE_HEADERS = {
   "Content-Type": "text/event-stream",
@@ -24,6 +27,7 @@ export interface SseStreamMeta {
   id: string;
   created: number;
   model: string;
+  includeUsage?: boolean;
 }
 
 export class SseStreamWriter {
@@ -37,12 +41,13 @@ export class SseStreamWriter {
   static begin(
     res: ServerResponse,
     model: string,
-    overrides?: Partial<Pick<SseStreamMeta, "id" | "created">>,
+    overrides?: Partial<Pick<SseStreamMeta, "id" | "created" | "includeUsage">>,
   ): SseStreamWriter {
     const meta: SseStreamMeta = {
       id: overrides?.id ?? `chatcmpl-${crypto.randomBytes(12).toString("hex")}`,
       created: overrides?.created ?? Math.floor(Date.now() / 1000),
       model,
+      includeUsage: overrides?.includeUsage ?? false,
     };
     res.writeHead(200, SSE_HEADERS);
     flush(res);
@@ -59,6 +64,7 @@ export class SseStreamWriter {
       object: "chat.completion.chunk",
       created: this.meta.created,
       model: this.meta.model,
+      system_fingerprint: SYSTEM_FINGERPRINT,
       choices: [{ index: 0, delta: { role: "assistant" }, finish_reason: null }],
     });
   }
@@ -73,6 +79,7 @@ export class SseStreamWriter {
       object: "chat.completion.chunk",
       created: this.meta.created,
       model: this.meta.model,
+      system_fingerprint: SYSTEM_FINGERPRINT,
       choices: [
         {
           index: 0,
@@ -87,29 +94,43 @@ export class SseStreamWriter {
     toolCalls: NonNullable<ChatCompletionJSON["choices"][0]["message"]["tool_calls"]>,
   ): void {
     this.writeRoleAssistant();
+    const indexed = toolCalls.map((tc, index) => ({ index, ...tc }));
     writeEvent(this.res, {
       id: this.meta.id,
       object: "chat.completion.chunk",
       created: this.meta.created,
       model: this.meta.model,
+      system_fingerprint: SYSTEM_FINGERPRINT,
       choices: [
         {
           index: 0,
-          delta: { tool_calls: toolCalls },
+          delta: { tool_calls: indexed },
           finish_reason: null,
         },
       ],
     });
   }
 
-  finish(finishReason: string): void {
+  finish(finishReason: string, usage?: OpenAIChatUsage): void {
     writeEvent(this.res, {
       id: this.meta.id,
       object: "chat.completion.chunk",
       created: this.meta.created,
       model: this.meta.model,
+      system_fingerprint: SYSTEM_FINGERPRINT,
       choices: [{ index: 0, delta: {}, finish_reason: finishReason }],
     });
+    if (this.meta.includeUsage) {
+      writeEvent(this.res, {
+        id: this.meta.id,
+        object: "chat.completion.chunk",
+        created: this.meta.created,
+        model: this.meta.model,
+        system_fingerprint: SYSTEM_FINGERPRINT,
+        choices: [],
+        usage: usage ?? toOpenAIChatUsage(undefined),
+      });
+    }
     this.res.write("data: [DONE]\n\n");
     flush(this.res);
     this.res.end();
@@ -136,5 +157,5 @@ export function writeSseFromCompletion(res: ServerResponse, completion: ChatComp
   if (choice.message.tool_calls) {
     writer.writeToolCalls(choice.message.tool_calls);
   }
-  writer.finish(choice.finish_reason);
+  writer.finish(choice.finish_reason, completion.usage);
 }

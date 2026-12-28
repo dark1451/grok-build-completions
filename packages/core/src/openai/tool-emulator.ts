@@ -5,6 +5,51 @@ If you must call a tool, use: {"tool":"<name>","arguments":{...}}
 If you answer in plain text, use: {"text":"..."}
 The tools listed above are provided by the client and are not callable in your own environment. Do not invoke them through any native or built-in tool-calling mechanism, and do not try to inspect them with file or search tools. To call one of them, write the JSON object {"tool":"<name>","arguments":{...}} as your text response; only that text is delivered to the client as a tool call.`;
 
+export type NormalizedToolChoice =
+  "none" | "auto" | "required" | { type: "function"; name: string };
+
+export function buildToolInstructions(options?: {
+  parallelToolCalls?: boolean;
+  toolChoice?: NormalizedToolChoice;
+}): string {
+  const parallel = options?.parallelToolCalls !== false;
+  const choice = options?.toolChoice ?? "auto";
+  const lines: string[] = [
+    "Respond with a single JSON object only (no markdown fences, no extra text).",
+  ];
+  if (typeof choice === "object") {
+    lines.push(
+      `You MUST call the tool "${choice.name}". Do not answer in plain text. Use: {"tool":"${choice.name}","arguments":{...}}`,
+    );
+    if (parallel) {
+      lines.push(
+        `To call "${choice.name}" multiple times in one response, use: {"tool_calls":[{"name":"${choice.name}","arguments":{...}},...]}`,
+      );
+    }
+  } else if (choice === "required") {
+    lines.push(
+      'You MUST call at least one declared tool. Do not answer in plain text. Use: {"tool":"<name>","arguments":{...}}',
+    );
+    if (parallel) {
+      lines.push(
+        'To call multiple tools in one response, use: {"tool_calls":[{"name":"<name>","arguments":{...}},...]}',
+      );
+    }
+  } else {
+    lines.push('If you must call a tool, use: {"tool":"<name>","arguments":{...}}');
+    if (parallel) {
+      lines.push(
+        'To call multiple tools in one response, use: {"tool_calls":[{"name":"<name>","arguments":{...}},...]}',
+      );
+    }
+    lines.push('If you answer in plain text, use: {"text":"..."}');
+  }
+  lines.push(
+    'The tools listed above are provided by the client and are not callable in your own environment. Do not invoke them through any native or built-in tool-calling mechanism, and do not try to inspect them with file or search tools. To call one of them, write the JSON object {"tool":"<name>","arguments":{...}} as your text response; only that text is delivered to the client as a tool call.',
+  );
+  return lines.join("\n");
+}
+
 export interface ToolDefinition {
   type?: string;
   function?: { name?: string; description?: string; parameters?: unknown };
@@ -15,13 +60,23 @@ export interface ParsedModelOutput {
   text: string;
 }
 
+export interface ParsedToolCallItem {
+  name: string;
+  arguments: Record<string, unknown>;
+}
+
 export interface ParsedToolOutput {
   kind: "tool";
   name: string;
   arguments: Record<string, unknown>;
 }
 
-export type ParsedOutput = ParsedModelOutput | ParsedToolOutput;
+export interface ParsedToolCallsOutput {
+  kind: "tool_calls";
+  calls: ParsedToolCallItem[];
+}
+
+export type ParsedOutput = ParsedModelOutput | ParsedToolOutput | ParsedToolCallsOutput;
 
 export function extractJsonObject(text: string): unknown | null {
   const trimmed = text.trim();
@@ -149,30 +204,71 @@ export function parseModelOutput(
   return parsed;
 }
 
+function validateSingleCall(
+  name: string,
+  rawArgs: unknown,
+  tools: ToolDefinition[],
+  allowed: Set<string>,
+): ParsedToolCallItem | { error: string } {
+  if (tools.length > 0 && !allowed.has(name)) {
+    return { error: `Tool ${name} is not in the request` };
+  }
+  if (!isRecordValue(rawArgs)) {
+    return { error: `Tool ${name} arguments must be a JSON object` };
+  }
+  const schema = parametersSchema(name, tools);
+  const args = coerceArguments(rawArgs, schema);
+  const schemaError = checkSchema(args, schema);
+  if (schemaError) {
+    return { error: schemaError };
+  }
+  return { name, arguments: args };
+}
+
 function parseJsonValue(json: unknown, tools: ToolDefinition[]): ParsedOutput | { error: string } {
   if (!json || typeof json !== "object") {
     return { error: "Model output is not valid JSON" };
   }
   const obj = json as Record<string, unknown>;
+  const allowed = new Set(
+    tools.map((t) => t.function?.name).filter((n): n is string => typeof n === "string"),
+  );
+  if (Array.isArray(obj.tool_calls) && obj.tool_calls.length > 0) {
+    const calls: ParsedToolCallItem[] = [];
+    for (const item of obj.tool_calls) {
+      if (!isRecordValue(item)) {
+        return { error: "Each entry in tool_calls must be an object" };
+      }
+      const name =
+        typeof item.name === "string"
+          ? item.name
+          : typeof item.tool === "string"
+            ? item.tool
+            : undefined;
+      if (!name) {
+        return { error: "Each entry in tool_calls must include a tool name" };
+      }
+      const validated = validateSingleCall(name, item.arguments, tools, allowed);
+      if ("error" in validated) {
+        return validated;
+      }
+      calls.push(validated);
+    }
+    if (calls.length === 1) {
+      const only = calls[0] as ParsedToolCallItem;
+      return { kind: "tool", name: only.name, arguments: only.arguments };
+    }
+    return { kind: "tool_calls", calls };
+  }
   if (typeof obj.text === "string") {
     return { kind: "text", text: obj.text };
   }
   if (typeof obj.tool === "string" && obj.arguments && typeof obj.arguments === "object") {
-    const name = obj.tool;
-    const allowed = new Set(
-      tools.map((t) => t.function?.name).filter((n): n is string => typeof n === "string"),
-    );
-    if (tools.length > 0 && !allowed.has(name)) {
-      return { error: `Tool ${name} is not in the request` };
+    const validated = validateSingleCall(obj.tool, obj.arguments, tools, allowed);
+    if ("error" in validated) {
+      return validated;
     }
-    const rawArgs = obj.arguments as Record<string, unknown>;
-    const schema = parametersSchema(name, tools);
-    const args = coerceArguments(rawArgs, schema);
-    const schemaError = checkSchema(args, schema);
-    if (schemaError) {
-      return { error: schemaError };
-    }
-    return { kind: "tool", name, arguments: args };
+    return { kind: "tool", name: validated.name, arguments: validated.arguments };
   }
   return { error: "JSON missing text or tool field" };
 }

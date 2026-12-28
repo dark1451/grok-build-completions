@@ -5,7 +5,7 @@ import { readApiKey } from "../config/load-config.js";
 import { isModelAllowed } from "../config/model-allowlist.js";
 import { ContentLogger } from "../logger/content-logger.js";
 import { JsonLogger } from "../logger/json-logger.js";
-import { HTTP, type OpenAIErrorBody } from "../openai/errors.js";
+import { HTTP, type OpenAIErrorBody, openAIError } from "../openai/errors.js";
 import { authenticateRequest, parseBearerHeader } from "../tokens/auth.js";
 import type { TokenStore } from "../tokens/store.js";
 import type { ResolvedProfile } from "../types/profile.js";
@@ -56,7 +56,11 @@ export async function createHttpServer(options: CreateServerOptions): Promise<Ht
     }
 
     try {
-      if (req.method === "GET" && url.pathname === "/v1/models") {
+      if (url.pathname === "/v1/models") {
+        if (req.method !== "GET") {
+          sendJson(res, 405, HTTP.methodNotAllowed("Only GET is allowed for /v1/models").body);
+          return;
+        }
         await handleModels(req, res, {
           profile,
           adapter,
@@ -68,14 +72,47 @@ export async function createHttpServer(options: CreateServerOptions): Promise<Ht
         });
         return;
       }
-      if (req.method === "POST" && url.pathname === "/v1/chat/completions") {
+
+      const modelIdMatch = matchSingleSegment(url.pathname, "/v1/models/");
+      if (modelIdMatch !== null) {
+        if (req.method !== "GET") {
+          sendJson(res, 405, HTTP.methodNotAllowed("Only GET is allowed for /v1/models/{id}").body);
+          return;
+        }
+        await handleModelById(req, res, modelIdMatch, {
+          profile,
+          adapter,
+          apiKey,
+          modelsCache,
+          tokenStore,
+          log,
+          requestId,
+        });
+        return;
+      }
+
+      if (url.pathname === "/v1/chat/completions") {
+        if (req.method !== "POST") {
+          sendJson(
+            res,
+            405,
+            HTTP.methodNotAllowed("Only POST is allowed for /v1/chat/completions").body,
+          );
+          return;
+        }
         await handleChat(req, res, { profile, tokenStore, chat, log, requestId });
         return;
       }
-      sendJson(res, 404, HTTP.notFound("Not found").body);
+
+      sendJson(
+        res,
+        404,
+        HTTP.notFound(`Invalid URL (${req.method ?? "GET"} ${url.pathname})`, null, "unknown_url")
+          .body,
+      );
     } catch (err) {
       if (err instanceof ServerError) {
-        sendJson(res, err.status, openAIErr(err.type, err.message));
+        sendJson(res, err.status, openAIError(err.message, err.type, err.code, err.param));
         return;
       }
       log.error("unhandled", { requestId, error: String(err) });
@@ -93,6 +130,40 @@ export async function createHttpServer(options: CreateServerOptions): Promise<Ht
         server.close((e) => (e ? reject(e) : resolve()));
       }),
   };
+}
+
+function matchSingleSegment(pathname: string, prefix: string): string | null {
+  if (!pathname.startsWith(prefix)) {
+    return null;
+  }
+  const rest = pathname.slice(prefix.length);
+  if (!rest || rest.includes("/")) {
+    return null;
+  }
+  try {
+    return decodeURIComponent(rest);
+  } catch {
+    return null;
+  }
+}
+
+async function loadAllowedModels(ctx: {
+  profile: ResolvedProfile;
+  adapter: SdkAdapter;
+  apiKey: string;
+  modelsCache: ModelsCache;
+  controller: AbortController;
+}) {
+  let models = ctx.modelsCache.get();
+  if (!models) {
+    models = await abortable(
+      ctx.adapter.listModels(ctx.apiKey, ctx.controller.signal),
+      ctx.controller,
+    );
+    ctx.controller.signal.throwIfAborted();
+    ctx.modelsCache.set(models);
+  }
+  return models.filter((m) => isModelAllowed(m.id, ctx.profile.allowedModels));
 }
 
 async function handleModels(
@@ -119,17 +190,61 @@ async function handleModels(
   req.on("close", () => controller.abort());
 
   try {
-    let models = ctx.modelsCache.get();
-    if (!models) {
-      models = await abortable(ctx.adapter.listModels(ctx.apiKey, controller.signal), controller);
-      controller.signal.throwIfAborted();
-      ctx.modelsCache.set(models);
-    }
-    const allowed = models.filter((m) => isModelAllowed(m.id, ctx.profile.allowedModels));
+    const allowed = await loadAllowedModels({ ...ctx, controller });
     sendJson(res, 200, {
       object: "list",
       data: allowed.map((m) => ({ id: m.id, object: "model", created: 0, owned_by: "gbc" })),
     });
+  } catch {
+    if (controller.signal.aborted) {
+      sendJson(res, 504, HTTP.timeout("/v1/models timed out").body);
+    } else {
+      sendJson(res, 502, HTTP.apiError("Failed to list models").body);
+    }
+  } finally {
+    clearTimeout(timeout);
+    if (auth.tokenId !== "override") {
+      ctx.tokenStore.touchLastUsed(auth.tokenId);
+    }
+  }
+}
+
+async function handleModelById(
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+  modelId: string,
+  ctx: {
+    profile: ResolvedProfile;
+    adapter: SdkAdapter;
+    apiKey: string;
+    modelsCache: ModelsCache;
+    tokenStore: TokenStore;
+    log: JsonLogger;
+    requestId: string;
+  },
+): Promise<void> {
+  const auth = requireAuth(ctx.profile, ctx.tokenStore, req, ctx.log, ctx.requestId);
+  if (!auth.ok) {
+    sendJson(res, 401, auth.body);
+    return;
+  }
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), ctx.profile.modelsTimeoutMs);
+  req.on("close", () => controller.abort());
+
+  try {
+    const allowed = await loadAllowedModels({ ...ctx, controller });
+    const found = allowed.find((m) => m.id === modelId);
+    if (!found) {
+      sendJson(
+        res,
+        404,
+        HTTP.notFound(`The model '${modelId}' does not exist`, "model", "model_not_found").body,
+      );
+      return;
+    }
+    sendJson(res, 200, { id: found.id, object: "model", created: 0, owned_by: "gbc" });
   } catch {
     if (controller.signal.aborted) {
       sendJson(res, 504, HTTP.timeout("/v1/models timed out").body);
@@ -161,9 +276,9 @@ async function handleChat(
     return;
   }
 
-  let body: ChatCompletionRequest;
+  let rawBody: unknown;
   try {
-    body = JSON.parse(await readBody(req, MAX_BODY_BYTES)) as ChatCompletionRequest;
+    rawBody = JSON.parse(await readBody(req, MAX_BODY_BYTES)) as unknown;
   } catch (e) {
     const msg = e instanceof Error ? e.message : "Invalid JSON";
     if (msg.includes("too large")) {
@@ -174,8 +289,14 @@ async function handleChat(
     return;
   }
 
+  if (!rawBody || typeof rawBody !== "object" || Array.isArray(rawBody)) {
+    sendJson(res, 400, HTTP.badRequest("Request body must be a JSON object").body);
+    return;
+  }
+  const body = rawBody as ChatCompletionRequest;
+
   if (!Array.isArray(body.messages)) {
-    sendJson(res, 400, HTTP.badRequest("messages is required").body);
+    sendJson(res, 400, HTTP.badRequest("messages is required", "messages").body);
     return;
   }
 
@@ -209,7 +330,7 @@ async function handleChat(
       return;
     }
     if (err instanceof ServerError) {
-      sendJson(res, err.status, openAIErr(err.type, err.message));
+      sendJson(res, err.status, openAIError(err.message, err.type, err.code, err.param));
       return;
     }
     if (controller.signal.aborted) {
@@ -244,17 +365,6 @@ function sendJson(res: http.ServerResponse, status: number, body: unknown): void
   const payload = JSON.stringify(body);
   res.writeHead(status, { "Content-Type": "application/json" });
   res.end(payload);
-}
-
-function openAIErr(type: string, message: string): OpenAIErrorBody {
-  return {
-    error: {
-      message,
-      type,
-      param: null,
-      code: null,
-    },
-  };
 }
 
 function readBody(req: http.IncomingMessage, max: number): Promise<string> {

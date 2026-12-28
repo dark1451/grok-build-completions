@@ -12,6 +12,16 @@ export interface NativeToolCall {
   arguments: unknown;
 }
 
+/** Per-turn token usage reported by the underlying SDK. */
+export interface TokenUsageSummary {
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+  totalTokens: number;
+  reasoningTokens?: number;
+}
+
 export interface CompletionRequest {
   prompt: string;
   /** Tools the client declared; native SDK tool calls to these names are captured. */
@@ -19,6 +29,8 @@ export interface CompletionRequest {
   images: ParsedImage[];
   modelId: string;
   modelParams?: Record<string, unknown>;
+  /** Optional output token cap mapped to SDK RunLimits.maxOutputTokens. */
+  maxOutputTokens?: number;
   cwd: string;
   apiKey: string;
   signal?: AbortSignal;
@@ -28,6 +40,10 @@ export interface CompletionResult {
   text: string;
   /** Native tool calls captured for client-declared tools, if the model made any. */
   nativeToolCalls?: NativeToolCall[];
+  /** Token usage reported by the SDK when available. */
+  usage?: TokenUsageSummary;
+  /** Completion finish reason reported by the SDK when abnormal (e.g. length). */
+  finishReason?: "stop" | "length" | "content_filter";
 }
 
 /** One incremental assistant text piece (never cumulative). */

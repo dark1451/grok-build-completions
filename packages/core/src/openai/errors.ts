@@ -19,17 +19,21 @@ export function openAIError(
 }
 
 export const HTTP = {
-  badRequest: (message: string) => ({
+  badRequest: (message: string, param: string | null = null, code: string | null = null) => ({
     status: 400,
-    body: openAIError(message, "invalid_request_error"),
+    body: openAIError(message, "invalid_request_error", code, param),
   }),
   unauthorized: (message: string, code: string | null = "invalid_api_key") => ({
     status: 401,
     body: openAIError(message, "invalid_request_error", code),
   }),
-  notFound: (message: string) => ({
+  notFound: (message: string, param: string | null = null, code: string | null = null) => ({
     status: 404,
-    body: openAIError(message, "invalid_request_error"),
+    body: openAIError(message, "invalid_request_error", code, param),
+  }),
+  methodNotAllowed: (message: string) => ({
+    status: 405,
+    body: openAIError(message, "invalid_request_error", "method_not_allowed"),
   }),
   payloadTooLarge: (message: string) => ({
     status: 413,

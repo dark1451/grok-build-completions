@@ -86,6 +86,16 @@ curl -sS http://127.0.0.1:47831/v1/chat/completions \
   -d '{"model":"grok-4.7","stream":true,"messages":[{"role":"user","content":"Hi"}]}'
 ```
 
+## OpenAI API 호환 범위
+
+텍스트 생성 표면(`GET /v1/models`, `GET /v1/models/{id}`, `POST /v1/chat/completions`)을 지원합니다. 이미지 생성·음성·임베딩 등 지원하지 않는 경로는 OpenAI 형식의 HTTP 404(`code: "unknown_url"`), 잘못된 HTTP 메서드는 HTTP 405로 응답합니다.
+
+### `POST /v1/chat/completions`
+
+- **지원:** `model`, `messages`(텍스트 및 `data:` 이미지 URL), `tools`(`type: "function"`), `tool_choice`(`"none"`, `"auto"`, `"required"`, `{"type":"function","function":{"name":"..."}}`), `parallel_tool_calls`(기본 `true`, 다중 `tool_calls` 반환), `stop`(문자열 또는 최대 4개 배열, 스트리밍 경계 포함), `max_tokens` / `max_completion_tokens`(`@cursor/sdk` `limits.maxOutputTokens`로 전달; SDK 특성상 모델 호출 종료 후 검사하므로 단일 호출이 상한을 넘길 수 있음), `response_format`(`text`, `json_object`, `json_schema` 검증 및 복구 재시도), `stream`, `stream_options.include_usage`, 응답 `usage`·`system_fingerprint`·`finish_reason`(`stop`, `tool_calls`, `length`).
+- **400 오류로 거부(결과가 달라지지만 SDK에서 미지원):** `n > 1`, `logprobs: true`, `top_logprobs`, `audio`, `"text"` 이외의 `modalities`, `prediction`, 메시지의 `input_audio` 파트.
+- **수용 후 무시(`@cursor/sdk` 1.7.0에 샘플링 제어 없음):** `temperature`, `top_p`, `seed`, `presence_penalty`, `frequency_penalty`, `logit_bias`, `user`, `metadata`, `store`, `service_tier`, `prompt_cache_key`, `reasoning_effort`, `verbosity`, `safety_identifier`.
+
 ## 클라이언트 연결
 
 - Base URL: `http://127.0.0.1:47831/v1`

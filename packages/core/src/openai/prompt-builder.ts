@@ -14,7 +14,16 @@ export interface BuiltPrompt {
   images: ParsedImage[];
 }
 
-export function messagesToPrompt(messages: ChatMessage[], toolsJson: string | null): BuiltPrompt {
+export interface PromptBuildOptions {
+  toolInstructions?: string;
+  responseFormatInstructions?: string;
+}
+
+export function messagesToPrompt(
+  messages: ChatMessage[],
+  toolsJson: string | null,
+  options?: PromptBuildOptions,
+): BuiltPrompt {
   const lines: string[] = [];
   const images: ParsedImage[] = [];
 
@@ -38,7 +47,14 @@ export function messagesToPrompt(messages: ChatMessage[], toolsJson: string | nu
     lines.push("Available tools (JSON Schema):");
     lines.push(toolsJson);
     lines.push("");
-    lines.push(OUTPUT_FORMAT_INSTRUCTIONS);
+    lines.push(options?.toolInstructions ?? OUTPUT_FORMAT_INSTRUCTIONS);
+  }
+
+  if (options?.responseFormatInstructions) {
+    if (toolsJson) {
+      lines.push("");
+    }
+    lines.push(options.responseFormatInstructions);
   }
 
   return { text: lines.join("\n").trim(), images };
