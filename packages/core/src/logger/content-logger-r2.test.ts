@@ -149,4 +149,25 @@ describe("bugbot round 2 redaction", () => {
     );
     expect(redactString('schema {"max_tokens": 55, "api_token": "t55"}')).not.toContain("t55");
   });
+  it("redacts plural secret field names but keeps token counts", () => {
+    const out = JSON.stringify(
+      sanitizeForContentLog({
+        passwords: "pw1",
+        api_keys: "ak1",
+        credentials: "cr1",
+        client_secrets: "cs1",
+        refresh_tokens: "rt1",
+        max_tokens: 42,
+      }),
+    );
+    for (const s of ["pw1", "ak1", "cr1", "cs1", "rt1"]) expect(out).not.toContain(s);
+    expect(out).toContain('"max_tokens":42');
+    expect(redactString('x {"credentials": "cr2"} y')).not.toContain("cr2");
+  });
+
+  it("keeps prose after a secret value whose closing quote is followed by punctuation", () => {
+    const out = redactString('the field "password": "hunter2". Then the user clicked OK (done)');
+    expect(out).not.toContain("hunter2");
+    expect(out).toContain("Then the user clicked OK (done)");
+  });
 });

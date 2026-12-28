@@ -115,9 +115,10 @@ const SECRET_NAMES =
   "(?:authorization|proxy-authorization|api[-_]?key|x-api-key|access[-_]?token|token|secret|password|cookie|set-cookie)";
 // Also compound names such as refresh_token, client_secret, private_key, accessToken.
 // Plural "*_tokens" names (max_tokens, prompt_tokens, total_tokens) are counts, not secrets.
-const TOKEN_COUNT_KEY = /tokens$/i;
+const TOKEN_COUNT_KEY =
+  /^(?:max|min|num|prompt|completion|total|input|output|cached|reasoning|context)[-_]?tokens$/i;
 const SECRET_KEY = new RegExp(
-  `^(?:${SECRET_NAMES}|.*(?:token|secret|passw(?:or)?d|api[-_]?key|private[-_]?key|credential))$`,
+  `^(?:${SECRET_NAMES}|.*(?:token|secret|passw(?:or)?d|api[-_]?key|private[-_]?key|credential)s?)$`,
   "i",
 );
 
@@ -264,13 +265,17 @@ function redactEmbeddedSecrets(value: string): string {
     }
     let e = valueQuote + 1;
     let close = -1;
+    const candidates: number[] = [];
     while (e < value.length) {
       if (value[e] === BS) {
         const next = skipBackslashes(value, e);
         if (value[next] === '"') {
-          if (closesString(next - e, valueQuote - c) && followedByValueEnd(value, next)) {
-            close = e;
-            break;
+          if (closesString(next - e, valueQuote - c)) {
+            candidates.push(e);
+            if (followedByValueEnd(value, next)) {
+              close = e;
+              break;
+            }
           }
           e = next + 1;
           continue;
@@ -278,11 +283,19 @@ function redactEmbeddedSecrets(value: string): string {
         e = next + 1;
         continue;
       }
-      if (value[e] === '"' && valueQuote === c && followedByValueEnd(value, e)) {
-        close = e;
-        break;
+      if (value[e] === '"' && valueQuote === c && closesString(0, 0)) {
+        candidates.push(e);
+        if (followedByValueEnd(value, e)) {
+          close = e;
+          break;
+        }
       }
       e++;
+    }
+    if (close === -1 && candidates.length > 0) {
+      // No candidate is followed by a JSON terminator (e.g. prose). Use the last
+      // structural close so later text is kept.
+      close = candidates[candidates.length - 1] as number;
     }
     if (close === -1) {
       out += value.slice(i, valueQuote + 1) + "[REDACTED]";
