@@ -20,7 +20,7 @@ const desktopArgsSchema = z
 
 export interface ToolDefinition {
   type?: string;
-  function?: { name?: string; parameters?: unknown };
+  function?: { name?: string; description?: string; parameters?: unknown };
 }
 
 export interface ParsedModelOutput {

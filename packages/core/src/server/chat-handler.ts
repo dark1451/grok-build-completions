@@ -4,6 +4,7 @@ import { scanToolEnvelope } from "../adapter/json-text-stream.js";
 import type { SdkAdapter } from "../adapter/types.js";
 import { resolveModelId } from "../adapter/types.js";
 import { isModelAllowed, modelNotAllowedMessage } from "../config/model-allowlist.js";
+import type { ContentLogger } from "../logger/content-logger.js";
 import type { JsonLogger } from "../logger/json-logger.js";
 import { HTTP } from "../openai/errors.js";
 import { isHttpImageUrl, parseDataImageUrl } from "../openai/images.js";
@@ -39,6 +40,87 @@ export interface ChatCompletionJSON {
   }>;
 }
 
+interface AttemptRecord {
+  attempt: number;
+  repair: boolean;
+  sdkPrompt: string;
+  sdkImages: Array<{ mimeType: string; bytes: number }>;
+  rawOutput?: string;
+  parsed?: unknown;
+  error?: string;
+}
+
+/** Collects one request's content for the opt-in content log. */
+class ContentTrace {
+  readonly attempts: AttemptRecord[] = [];
+  result: Record<string, unknown> | undefined;
+  private current: AttemptRecord | undefined;
+
+  constructor(
+    private readonly logger: ContentLogger,
+    private readonly base: Record<string, unknown>,
+    private readonly started: number,
+  ) {}
+
+  beginAttempt(
+    attempt: number,
+    sdkPrompt: string,
+    images: Array<{ data: string; mimeType: string }>,
+  ): void {
+    this.current = {
+      attempt,
+      repair: attempt > 0,
+      sdkPrompt,
+      sdkImages: images.map((img) => ({
+        mimeType: img.mimeType,
+        bytes: Buffer.from(img.data, "base64").length,
+      })),
+    };
+    this.attempts.push(this.current);
+  }
+
+  rawOutput(text: string): void {
+    if (this.current) {
+      this.current.rawOutput = text;
+    }
+  }
+
+  parsed(value: unknown): void {
+    if (this.current) {
+      this.current.parsed = value;
+    }
+  }
+
+  attemptError(message: string): void {
+    if (this.current && this.current.error === undefined) {
+      this.current.error = message;
+    }
+  }
+
+  finish(result: Record<string, unknown>): void {
+    this.result = result;
+  }
+
+  write(): void {
+    this.logger.write({
+      ts: new Date().toISOString(),
+      ...this.base,
+      attempts: this.attempts,
+      result: this.result ?? { kind: "incomplete" },
+      durationMs: Date.now() - this.started,
+    });
+  }
+}
+
+function toolSummary(tools: ToolDefinition[]): Array<Record<string, unknown>> {
+  return tools.map((t) => ({
+    type: t.type,
+    name: t.function?.name,
+    description: t.function?.description,
+    parameters: t.function?.parameters,
+  }));
+}
+
 export class ChatHandler {
   private inflight = 0;
 
@@ -58,7 +140,33 @@ export class ChatHandler {
     private readonly adapter: SdkAdapter,
     private readonly apiKey: string,
     private readonly log: JsonLogger,
+    private readonly contentLog: ContentLogger | null = null,
   ) {}
+
+  private startTrace(
+    body: ChatCompletionRequest,
+    requestId: string,
+    stream: boolean,
+    modelId: string,
+    started: number,
+  ): ContentTrace | null {
+    if (!this.contentLog) {
+      return null;
+    }
+    const tools = body.tools ?? [];
+    return new ContentTrace(
+      this.contentLog,
+      {
+        requestId,
+        stream,
+        requestedModel: body.model ?? null,
+        model: modelId,
+        messages: body.messages,
+        tools: toolSummary(tools),
+      },
+      started,
+    );
+  }
 
   async handle(
     body: ChatCompletionRequest,
@@ -92,6 +200,45 @@ export class ChatHandler {
     );
 
     const started = Date.now();
+    const trace = this.startTrace(body, options.requestId, false, modelId, started);
+    try {
+      return await this.runAttempts(options, {
+        tools,
+        prompt,
+        images,
+        modelId,
+        params,
+        started,
+        trace,
+      });
+    } catch (err) {
+      trace?.finish({
+        kind: "error",
+        error: options.signal.aborted
+          ? "Request aborted"
+          : err instanceof Error
+            ? err.message
+            : String(err),
+      });
+      throw err;
+    } finally {
+      trace?.write();
+    }
+  }
+
+  private async runAttempts(
+    options: { requestId: string; signal: AbortSignal },
+    ctx: {
+      tools: ToolDefinition[];
+      prompt: string;
+      images: Array<{ data: string; mimeType: string }>;
+      modelId: string;
+      params: Record<string, unknown> | undefined;
+      started: number;
+      trace: ContentTrace | null;
+    },
+  ): Promise<ChatCompletionJSON> {
+    const { tools, prompt, images, modelId, params, started, trace } = ctx;
     let attempt = 0;
     let lastError = "Model output invalid";
     let rawText = "";
@@ -102,17 +249,26 @@ export class ChatHandler {
         attempt === 0
           ? ""
           : `\n\nPrevious response failed validation: ${lastError}. Fix the JSON and respond again.`;
-      const result = await this.adapter.complete({
-        prompt: prompt + repairHint,
-        images,
-        modelId,
-        modelParams: params,
-        cwd: this.profile.stateDir,
-        apiKey: this.apiKey,
-        signal: options.signal,
-      });
+      trace?.beginAttempt(attempt, prompt + repairHint, images);
+      let result: { text: string };
+      try {
+        result = await this.adapter.complete({
+          prompt: prompt + repairHint,
+          images,
+          modelId,
+          modelParams: params,
+          cwd: this.profile.stateDir,
+          apiKey: this.apiKey,
+          signal: options.signal,
+        });
+      } catch (err) {
+        trace?.attemptError(err instanceof Error ? err.message : String(err));
+        throw err;
+      }
       rawText = result.text;
+      trace?.rawOutput(rawText);
       const parsed = parseModelOutput(rawText, tools);
+      trace?.parsed(parsed);
       // Without tools the model is not asked for the JSON envelope, so plain text is the answer.
       if (tools.length === 0 && "error" in parsed && rawText.trim()) {
         this.log.info("chat completion", {
@@ -121,10 +277,12 @@ export class ChatHandler {
           durationMs: Date.now() - started,
           kind: "text",
         });
+        trace?.finish({ kind: "text", content: rawText.trim(), finish_reason: "stop" });
         return buildCompletion(modelId, rawText.trim(), null, "stop");
       }
       if ("error" in parsed) {
         lastError = parsed.error;
+        trace?.attemptError(parsed.error);
         attempt++;
         continue;
       }
@@ -135,15 +293,13 @@ export class ChatHandler {
           durationMs: Date.now() - started,
           kind: "text",
         });
+        trace?.finish({ kind: "text", content: parsed.text, finish_reason: "stop" });
         return buildCompletion(modelId, parsed.text, null, "stop");
       }
       if (tools.length === 0) {
-        return buildCompletion(
-          modelId,
-          parsed.kind === "tool" ? JSON.stringify(parsed) : rawText,
-          null,
-          "stop",
-        );
+        const content = parsed.kind === "tool" ? JSON.stringify(parsed) : rawText;
+        trace?.finish({ kind: "text", content, finish_reason: "stop" });
+        return buildCompletion(modelId, content, null, "stop");
       }
       const tc = toOpenAIToolCalls(parsed.name, parsed.arguments);
       this.log.info("chat completion", {
@@ -152,9 +308,11 @@ export class ChatHandler {
         durationMs: Date.now() - started,
         kind: "tool",
       });
+      trace?.finish({ kind: "tool_calls", tool_calls: [tc], finish_reason: "tool_calls" });
       return buildCompletion(modelId, null, [tc], "tool_calls");
     }
 
+    trace?.finish({ kind: "error", error: lastError, status: 502 });
     throw new ServerError(502, "api_error", lastError);
   }
 
@@ -174,6 +332,7 @@ export class ChatHandler {
     }
     this.inflight++;
     let writer: SseStreamWriter | undefined;
+    let trace: ContentTrace | null = null;
     try {
       this.assertModelAllowed(body);
       const tools = body.tools ?? [];
@@ -189,6 +348,7 @@ export class ChatHandler {
 
       writer = SseStreamWriter.begin(res, modelId);
       const started = Date.now();
+      trace = this.startTrace(body, options.requestId, true, modelId, started);
       let attempt = 0;
       let lastError = "Model output invalid";
 
@@ -204,73 +364,82 @@ export class ChatHandler {
         let envelopeStreamed = "";
         let plainForwarded = 0;
 
-        if (streamLive && tools.length === 0) {
-          const iter = this.adapter.streamCompletion({
-            prompt: prompt + repairHint,
-            images,
-            modelId,
-            modelParams: params,
-            cwd: this.profile.stateDir,
-            apiKey: this.apiKey,
-            signal: options.signal,
-          });
-          let next = await iter.next();
-          while (!next.done) {
-            rawText += next.value.delta;
-            streamedDeltas = true;
-            writer.writeContentDelta(next.value.delta);
-            next = await iter.next();
-          }
-          rawText = next.value.text;
-        } else if (streamLive && tools.length > 0) {
-          const iter = this.adapter.streamCompletion({
-            prompt: prompt + repairHint,
-            images,
-            modelId,
-            modelParams: params,
-            cwd: this.profile.stateDir,
-            apiKey: this.apiKey,
-            signal: options.signal,
-          });
-          let next = await iter.next();
-          while (!next.done) {
-            rawText += next.value.delta;
-            const scan = scanToolEnvelope(rawText);
-            if (scan.kind === "plain") {
-              // Model ignored the JSON envelope instruction and answered in plain text.
-              const piece = rawText.slice(plainForwarded);
-              plainForwarded = rawText.length;
-              if (piece) {
-                streamedDeltas = true;
-                writer.writeContentDelta(piece);
-              }
-            } else if (scan.kind === "text" && scan.text.startsWith(envelopeStreamed)) {
-              // Text envelope {"text":"..."}: forward the decoded string as it grows.
-              const piece = scan.text.slice(envelopeStreamed.length);
-              envelopeStreamed = scan.text;
-              if (piece) {
-                streamedDeltas = true;
-                writer.writeContentDelta(piece);
-              }
+        trace?.beginAttempt(attempt, prompt + repairHint, images);
+        try {
+          if (streamLive && tools.length === 0) {
+            const iter = this.adapter.streamCompletion({
+              prompt: prompt + repairHint,
+              images,
+              modelId,
+              modelParams: params,
+              cwd: this.profile.stateDir,
+              apiKey: this.apiKey,
+              signal: options.signal,
+            });
+            let next = await iter.next();
+            while (!next.done) {
+              rawText += next.value.delta;
+              streamedDeltas = true;
+              writer.writeContentDelta(next.value.delta);
+              next = await iter.next();
             }
-            // "tool" envelopes and undecided prefixes stay buffered until validated.
-            next = await iter.next();
+            rawText = next.value.text;
+          } else if (streamLive && tools.length > 0) {
+            const iter = this.adapter.streamCompletion({
+              prompt: prompt + repairHint,
+              images,
+              modelId,
+              modelParams: params,
+              cwd: this.profile.stateDir,
+              apiKey: this.apiKey,
+              signal: options.signal,
+            });
+            let next = await iter.next();
+            while (!next.done) {
+              rawText += next.value.delta;
+              const scan = scanToolEnvelope(rawText);
+              if (scan.kind === "plain") {
+                // Model ignored the JSON envelope instruction and answered in plain text.
+                const piece = rawText.slice(plainForwarded);
+                plainForwarded = rawText.length;
+                if (piece) {
+                  streamedDeltas = true;
+                  writer.writeContentDelta(piece);
+                }
+              } else if (scan.kind === "text" && scan.text.startsWith(envelopeStreamed)) {
+                // Text envelope {"text":"..."}: forward the decoded string as it grows.
+                const piece = scan.text.slice(envelopeStreamed.length);
+                envelopeStreamed = scan.text;
+                if (piece) {
+                  streamedDeltas = true;
+                  writer.writeContentDelta(piece);
+                }
+              }
+              // "tool" envelopes and undecided prefixes stay buffered until validated.
+              next = await iter.next();
+            }
+            rawText = next.value.text;
+          } else {
+            const result = await this.adapter.complete({
+              prompt: prompt + repairHint,
+              images,
+              modelId,
+              modelParams: params,
+              cwd: this.profile.stateDir,
+              apiKey: this.apiKey,
+              signal: options.signal,
+            });
+            rawText = result.text;
           }
-          rawText = next.value.text;
-        } else {
-          const result = await this.adapter.complete({
-            prompt: prompt + repairHint,
-            images,
-            modelId,
-            modelParams: params,
-            cwd: this.profile.stateDir,
-            apiKey: this.apiKey,
-            signal: options.signal,
-          });
-          rawText = result.text;
+        } catch (err) {
+          trace?.rawOutput(rawText);
+          trace?.attemptError(err instanceof Error ? err.message : String(err));
+          throw err;
         }
+        trace?.rawOutput(rawText);
 
         const parsed = parseModelOutput(rawText, tools);
+        trace?.parsed(parsed);
         if (tools.length === 0 && "error" in parsed && rawText.trim()) {
           if (!streamedDeltas) {
             writer.writeContentDelta(rawText.trim());
@@ -281,12 +450,15 @@ export class ChatHandler {
             durationMs: Date.now() - started,
             kind: "text",
           });
+          trace?.finish({ kind: "text", content: rawText.trim(), finish_reason: "stop" });
           writer.finish("stop");
           return;
         }
         if ("error" in parsed) {
           lastError = parsed.error;
+          trace?.attemptError(parsed.error);
           if (streamedDeltas) {
+            trace?.finish({ kind: "error", error: lastError });
             writer.writeError(HTTP.apiError(lastError).body);
             return;
           }
@@ -310,17 +482,21 @@ export class ChatHandler {
             durationMs: Date.now() - started,
             kind: "text",
           });
+          trace?.finish({ kind: "text", content: text, finish_reason: "stop" });
           writer.finish("stop");
           return;
         }
         if (tools.length === 0) {
           const content = parsed.kind === "tool" ? JSON.stringify(parsed) : rawText;
           writer.writeContentDelta(content);
+          trace?.finish({ kind: "text", content, finish_reason: "stop" });
           writer.finish("stop");
           return;
         }
         if (plainForwarded > 0) {
-          writer.writeError(HTTP.apiError("Model output mixed plain text with a tool call").body);
+          const mixed = "Model output mixed plain text with a tool call";
+          trace?.finish({ kind: "error", error: mixed });
+          writer.writeError(HTTP.apiError(mixed).body);
           return;
         }
         const tc = toOpenAIToolCalls(parsed.name, parsed.arguments);
@@ -331,12 +507,22 @@ export class ChatHandler {
           durationMs: Date.now() - started,
           kind: "tool",
         });
+        trace?.finish({ kind: "tool_calls", tool_calls: [tc], finish_reason: "tool_calls" });
         writer.finish("tool_calls");
         return;
       }
 
+      trace?.finish({ kind: "error", error: lastError });
       writer.writeError(HTTP.apiError(lastError).body);
     } catch (err) {
+      trace?.finish({
+        kind: "error",
+        error: options.signal.aborted
+          ? "Request aborted"
+          : err instanceof Error
+            ? err.message
+            : String(err),
+      });
       if (writer) {
         if (options.signal.aborted) {
           writer.writeError(HTTP.timeout("Request aborted").body);
@@ -358,6 +544,7 @@ export class ChatHandler {
       }
       throw err;
     } finally {
+      trace?.write();
       this.inflight--;
     }
   }

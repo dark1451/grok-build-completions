@@ -7,6 +7,11 @@ export interface ProfileConfig {
   port?: number;
   model?: string;
   logLevel?: LogLevel;
+  /**
+   * Opt-in request/response content log. `false`/omitted = off,
+   * `true` = `<stateDir>/request-content.jsonl`, string = file path.
+   */
+  logContent?: boolean | string;
   apiKeyEnv?: string;
   tokenEnv?: string;
   runtime?: "local" | "cloud";
@@ -37,6 +42,8 @@ export interface ResolvedProfile {
   port: number;
   model: string;
   logLevel: LogLevel;
+  /** Absolute path of the content log file, or null when content logging is off. */
+  logContentPath: string | null;
   apiKeyEnv: string;
   tokenEnv: string | undefined;
   runtime: "local" | "cloud";
@@ -59,6 +66,8 @@ export interface StartOverrides {
   port?: number;
   model?: string;
   logLevel?: LogLevel;
+  /** `true` = default file in the state dir, string = file path. */
+  logContent?: boolean | string;
   configPath?: string;
   allowedModels?: string[];
 }

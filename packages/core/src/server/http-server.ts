@@ -3,6 +3,7 @@ import type { AddressInfo } from "node:net";
 import type { SdkAdapter } from "../adapter/types.js";
 import { readApiKey } from "../config/load-config.js";
 import { isModelAllowed } from "../config/model-allowlist.js";
+import { ContentLogger } from "../logger/content-logger.js";
 import { JsonLogger } from "../logger/json-logger.js";
 import { HTTP, type OpenAIErrorBody } from "../openai/errors.js";
 import { authenticateRequest, parseBearerHeader } from "../tokens/auth.js";
@@ -34,7 +35,15 @@ export async function createHttpServer(options: CreateServerOptions): Promise<Ht
   }
 
   const modelsCache = new ModelsCache();
-  const chat = new ChatHandler(profile, adapter, apiKey, log);
+  const contentLog = profile.logContentPath
+    ? new ContentLogger(profile.logContentPath, {
+        onError: (e) => log.warn("content log write failed", { error: String(e) }),
+      })
+    : null;
+  if (contentLog) {
+    log.info("content logging enabled", { file: contentLog.filePath });
+  }
+  const chat = new ChatHandler(profile, adapter, apiKey, log, contentLog);
 
   const server = http.createServer(async (req, res) => {
     const requestId = cryptoRandomId();
