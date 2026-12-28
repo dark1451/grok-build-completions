@@ -33,6 +33,7 @@ import {
 } from "../openai/tool-emulator.js";
 import { type OpenAIChatUsage, toOpenAIChatUsage } from "../openai/usage.js";
 import type { ResolvedProfile } from "../types/profile.js";
+import { ConcurrencyLimiter } from "./concurrency.js";
 import { SseStreamWriter, SYSTEM_FINGERPRINT } from "./sse.js";
 
 export interface ChatCompletionRequest {
@@ -551,7 +552,7 @@ function normalizeToolChoice(raw: unknown, tools: ToolDefinition[]): NormalizedT
 }
 
 export class ChatHandler {
-  private inflight = 0;
+  private readonly limiter: ConcurrencyLimiter;
 
   /**
    * The allowlist is checked against the name the client asked for (or the default
@@ -576,7 +577,10 @@ export class ChatHandler {
     private readonly apiKey: string,
     private readonly log: JsonLogger,
     private readonly contentLog: ContentLogger | null = null,
-  ) {}
+    limiter?: ConcurrencyLimiter,
+  ) {
+    this.limiter = limiter ?? new ConcurrencyLimiter(profile.maxConcurrent);
+  }
 
   private startTrace(
     body: ChatCompletionRequest,
@@ -628,9 +632,6 @@ export class ChatHandler {
     body: ChatCompletionRequest,
     options: { requestId: string; signal: AbortSignal },
   ): Promise<ChatCompletionJSON> {
-    if (this.inflight >= this.profile.maxConcurrent) {
-      throw new ServerError(503, "server_error", "Too many concurrent requests");
-    }
     this.assertModelAllowed(body);
     const norm = validateChatRequest(body);
 
@@ -641,7 +642,9 @@ export class ChatHandler {
     );
     const built = this.buildInitialPrompt(body, norm);
 
-    this.inflight++;
+    if (!this.limiter.tryAcquire()) {
+      throw new ServerError(503, "server_error", "Too many concurrent requests");
+    }
     const started = Date.now();
     const trace = this.startTrace(body, options.requestId, false, modelId, started);
     try {
@@ -760,7 +763,7 @@ export class ChatHandler {
       throw err;
     } finally {
       trace?.write();
-      this.inflight--;
+      this.limiter.release();
     }
   }
 
@@ -774,9 +777,6 @@ export class ChatHandler {
     options: { requestId: string; signal: AbortSignal },
     res: ServerResponse,
   ): Promise<void> {
-    if (this.inflight >= this.profile.maxConcurrent) {
-      throw new ServerError(503, "server_error", "Too many concurrent requests");
-    }
     this.assertModelAllowed(body);
     const norm = validateChatRequest(body);
 
@@ -787,7 +787,9 @@ export class ChatHandler {
     );
     const built = this.buildInitialPrompt(body, norm);
 
-    this.inflight++;
+    if (!this.limiter.tryAcquire()) {
+      throw new ServerError(503, "server_error", "Too many concurrent requests");
+    }
     const started = Date.now();
     const trace = this.startTrace(body, options.requestId, true, modelId, started);
     let writer: SseStreamWriter | undefined;
@@ -1039,7 +1041,7 @@ export class ChatHandler {
       throw err;
     } finally {
       trace?.write();
-      this.inflight--;
+      this.limiter.release();
     }
   }
 }

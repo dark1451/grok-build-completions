@@ -10,6 +10,7 @@ import { authenticateRequest, parseBearerHeader } from "../tokens/auth.js";
 import type { TokenStore } from "../tokens/store.js";
 import type { ResolvedProfile } from "../types/profile.js";
 import { type ChatCompletionRequest, ChatHandler, ServerError } from "./chat-handler.js";
+import { ConcurrencyLimiter } from "./concurrency.js";
 import { ModelsCache } from "./models-cache.js";
 import { ResponseSessionStore, type ResponseSessionStoreOptions } from "./response-store.js";
 import { type ResponsesCreateRequest, ResponsesHandler } from "./responses-handler.js";
@@ -46,9 +47,10 @@ export async function createHttpServer(options: CreateServerOptions): Promise<Ht
   if (contentLog) {
     log.info("content logging enabled", { file: contentLog.filePath });
   }
-  const chat = new ChatHandler(profile, adapter, apiKey, log, contentLog);
+  const limiter = new ConcurrencyLimiter(profile.maxConcurrent);
+  const chat = new ChatHandler(profile, adapter, apiKey, log, contentLog, limiter);
   const responseStore = new ResponseSessionStore(options.responseStoreOptions);
-  const responses = new ResponsesHandler(profile, adapter, apiKey, log, responseStore);
+  const responses = new ResponsesHandler(profile, adapter, apiKey, log, responseStore, limiter);
 
   const server = http.createServer(async (req, res) => {
     const requestId = cryptoRandomId();
@@ -170,10 +172,10 @@ export async function createHttpServer(options: CreateServerOptions): Promise<Ht
     server,
     port: addr.port,
     close: async () => {
-      await responseStore.closeAll();
       await new Promise<void>((resolve, reject) => {
         server.close((e) => (e ? reject(e) : resolve()));
       });
+      await responseStore.closeAll();
     },
   };
 }
@@ -397,13 +399,14 @@ async function handleResponsesCreate(
       res.on("close", abortRequest);
       await ctx.responses.handleStream(
         body,
-        { requestId: ctx.requestId, signal: controller.signal },
+        { requestId: ctx.requestId, signal: controller.signal, tokenId: auth.tokenId },
         res,
       );
     } else {
       const responseObj = await ctx.responses.handle(body, {
         requestId: ctx.requestId,
         signal: controller.signal,
+        tokenId: auth.tokenId,
       });
       sendJson(res, 200, responseObj);
     }
@@ -434,7 +437,7 @@ async function handleResponseGet(
     sendJson(res, 401, auth.body);
     return;
   }
-  const found = await ctx.responseStore.getResponse(responseId);
+  const found = await ctx.responseStore.getResponse(responseId, auth.tokenId);
   if (auth.tokenId !== "override") {
     ctx.tokenStore.touchLastUsed(auth.tokenId);
   }
@@ -466,7 +469,7 @@ async function handleResponseDelete(
     sendJson(res, 401, auth.body);
     return;
   }
-  const deleted = await ctx.responseStore.delete(responseId);
+  const deleted = await ctx.responseStore.delete(responseId, auth.tokenId);
   if (auth.tokenId !== "override") {
     ctx.tokenStore.touchLastUsed(auth.tokenId);
   }

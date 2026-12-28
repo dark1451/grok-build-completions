@@ -48,12 +48,21 @@ export interface OpenAIResponseObject {
   metadata: Record<string, string>;
 }
 
+export interface SessionPromptState {
+  instructions: string | null;
+  toolsSignature: string;
+  hadTools: boolean;
+  responseFormatSignature: string;
+}
+
 export interface StoredResponseEntry {
   response: OpenAIResponseObject;
   session: SdkSession | null;
   busy: boolean;
   lastAccessedAt: number;
   modelId: string;
+  ownerTokenId: string;
+  sessionState: SessionPromptState;
 }
 
 export interface ResponseSessionStoreOptions {
@@ -74,6 +83,7 @@ export class ResponseSessionStore {
   private readonly idleTtlMs: number;
   private readonly maxEntries: number;
   private readonly timer: ReturnType<typeof setInterval> | null;
+  private closed = false;
 
   constructor(options?: ResponseSessionStoreOptions) {
     this.idleTtlMs = options?.idleTtlMs ?? DEFAULT_IDLE_TTL_MS;
@@ -93,10 +103,13 @@ export class ResponseSessionStore {
     return this.entries.size;
   }
 
-  async getResponse(id: string): Promise<OpenAIResponseObject | null> {
+  async getResponse(id: string, ownerTokenId?: string): Promise<OpenAIResponseObject | null> {
     await this.evictExpired();
     const entry = this.entries.get(id);
     if (!entry) {
+      return null;
+    }
+    if (ownerTokenId !== undefined && entry.ownerTokenId !== ownerTokenId) {
       return null;
     }
     entry.lastAccessedAt = Date.now();
@@ -107,13 +120,14 @@ export class ResponseSessionStore {
   /**
    * Acquires the live session attached to a previous response ID for exclusive
    * use during one turn. Returns:
-   * - `not_found`: unknown or expired response ID
+   * - `not_found`: unknown, expired, or owned by a different token
    * - `busy`: another turn is currently running on that session
    * - `superseded`: a newer response already advanced this session
    * - `ok`: locked entry with its live session
    */
   async acquireForContinuation(
     id: string,
+    ownerTokenId?: string,
   ): Promise<
     | { status: "ok"; entry: StoredResponseEntry; session: SdkSession }
     | { status: "not_found" | "busy" | "superseded" }
@@ -121,6 +135,9 @@ export class ResponseSessionStore {
     await this.evictExpired();
     const entry = this.entries.get(id);
     if (!entry) {
+      return { status: "not_found" };
+    }
+    if (ownerTokenId !== undefined && entry.ownerTokenId !== ownerTokenId) {
       return { status: "not_found" };
     }
     if (entry.busy) {
@@ -135,24 +152,43 @@ export class ResponseSessionStore {
     return { status: "ok", entry, session: entry.session };
   }
 
-  releaseContinuation(id: string, transferredToNewResponse: boolean): void {
+  /**
+   * Releases a continuation lock. Returns `true` if the parent entry still
+   * exists in the store, or `false` if it was deleted while busy.
+   */
+  releaseContinuation(id: string, transferredToNewResponse: boolean): boolean {
     const entry = this.entries.get(id);
     if (!entry) {
-      return;
+      return false;
     }
     entry.busy = false;
     entry.lastAccessedAt = Date.now();
     if (transferredToNewResponse) {
       entry.session = null;
     }
+    return true;
   }
 
   async save(
     response: OpenAIResponseObject,
     session: SdkSession | null,
     modelId: string,
+    ownerTokenId: string,
+    sessionState: SessionPromptState,
   ): Promise<void> {
+    if (this.closed) {
+      if (session) {
+        await session.dispose().catch(() => undefined);
+      }
+      return;
+    }
     await this.evictExpired();
+    if (this.closed) {
+      if (session) {
+        await session.dispose().catch(() => undefined);
+      }
+      return;
+    }
     const now = Date.now();
     this.entries.set(response.id, {
       response,
@@ -160,18 +196,25 @@ export class ResponseSessionStore {
       busy: false,
       lastAccessedAt: now,
       modelId,
+      ownerTokenId,
+      sessionState,
     });
-    await this.evictOverflow();
+    await this.evictOverflow(response.id);
   }
 
-  async delete(id: string): Promise<boolean> {
+  async delete(id: string, ownerTokenId?: string): Promise<boolean> {
     await this.evictExpired();
     const entry = this.entries.get(id);
     if (!entry) {
       return false;
     }
+    if (ownerTokenId !== undefined && entry.ownerTokenId !== ownerTokenId) {
+      return false;
+    }
     this.entries.delete(id);
-    if (entry.session) {
+    // If a continuation is currently running on this entry, it owns the live
+    // session and will either transfer it to the new response or dispose it on failure.
+    if (!entry.busy && entry.session) {
       await entry.session.dispose().catch(() => undefined);
     }
     return true;
@@ -196,13 +239,13 @@ export class ResponseSessionStore {
     return toDispose.length;
   }
 
-  private async evictOverflow(): Promise<void> {
+  private async evictOverflow(protectId?: string): Promise<void> {
     const toDispose: SdkSession[] = [];
     for (const [id, entry] of this.entries) {
       if (this.entries.size <= this.maxEntries) {
         break;
       }
-      if (entry.busy) {
+      if (entry.busy || id === protectId) {
         continue;
       }
       this.entries.delete(id);
@@ -221,6 +264,7 @@ export class ResponseSessionStore {
   }
 
   async closeAll(): Promise<void> {
+    this.closed = true;
     if (this.timer) {
       clearInterval(this.timer);
     }

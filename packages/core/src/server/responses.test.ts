@@ -286,4 +286,203 @@ describe("OpenAI Responses API (/v1/responses)", () => {
       await handle.close();
     }
   });
+
+  it("enforces token ownership on GET, DELETE, and previous_response_id", async () => {
+    const { profile, store, token } = tempProfile();
+    const { plain: otherToken } = store.create("default", "other-client", "12m");
+    const adapter = new MockSdkAdapter({ responder: () => "secret" });
+    const handle = await createHttpServer({ profile, adapter, tokenStore: store });
+    try {
+      const r1 = await fetch(`http://127.0.0.1:${handle.port}/v1/responses`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ model: "grok-4.7", input: "hello" }),
+      });
+      expect(r1.status).toBe(200);
+      const j1 = (await r1.json()) as { id: string };
+
+      const gOther = await fetch(`http://127.0.0.1:${handle.port}/v1/responses/${j1.id}`, {
+        headers: { Authorization: `Bearer ${otherToken}` },
+      });
+      expect(gOther.status).toBe(404);
+
+      const dOther = await fetch(`http://127.0.0.1:${handle.port}/v1/responses/${j1.id}`, {
+        method: "DELETE",
+        headers: { Authorization: `Bearer ${otherToken}` },
+      });
+      expect(dOther.status).toBe(404);
+
+      const cOther = await fetch(`http://127.0.0.1:${handle.port}/v1/responses`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${otherToken}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ model: "grok-4.7", previous_response_id: j1.id, input: "hijack" }),
+      });
+      expect(cOther.status).toBe(404);
+      expect(adapter.sessions[0]?.disposed).toBe(false);
+    } finally {
+      await handle.close();
+    }
+  });
+
+  it("inherits session model when omitted, rejects model change, rejects store:false continuation and input_image file_id", async () => {
+    const { profile, store, token } = tempProfile();
+    const adapter = new MockSdkAdapter({ responder: () => JSON.stringify({ text: "ok" }) });
+    const handle = await createHttpServer({ profile, adapter, tokenStore: store });
+    try {
+      const r1 = await fetch(`http://127.0.0.1:${handle.port}/v1/responses`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          model: "custom-session-model",
+          instructions: "Stay concise",
+          tools: [{ type: "function", name: "ping", parameters: { type: "object" } }],
+          input: "turn 1",
+        }),
+      });
+      expect(r1.status).toBe(200);
+      const j1 = (await r1.json()) as { id: string; model: string };
+      expect(j1.model).toBe("custom-session-model");
+
+      // Changing model on continuation returns 400 and leaves parent continuable
+      const badModel = await fetch(`http://127.0.0.1:${handle.port}/v1/responses`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          model: "different-model",
+          previous_response_id: j1.id,
+          input: "turn 2",
+        }),
+      });
+      expect(badModel.status).toBe(400);
+      expect(((await badModel.json()) as { error: { param: string } }).error.param).toBe("model");
+
+      // store: false + previous_response_id returns 400 and leaves parent intact
+      const badStore = await fetch(`http://127.0.0.1:${handle.port}/v1/responses`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          previous_response_id: j1.id,
+          store: false,
+          input: "turn 2",
+        }),
+      });
+      expect(badStore.status).toBe(400);
+      expect(((await badStore.json()) as { error: { param: string } }).error.param).toBe("store");
+
+      // Omitting model inherits session model; repeated instructions are omitted; omitting tools sends plain-text note
+      const r2 = await fetch(`http://127.0.0.1:${handle.port}/v1/responses`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          previous_response_id: j1.id,
+          instructions: "Stay concise",
+          input: "turn 2 plain",
+        }),
+      });
+      expect(r2.status).toBe(200);
+      const j2 = (await r2.json()) as { model: string };
+      expect(j2.model).toBe("custom-session-model");
+      const turn2Prompt = adapter.sessions[0]?.turns[1]?.prompt ?? "";
+      expect(turn2Prompt).not.toContain("Stay concise");
+      expect(turn2Prompt).toContain("No tools are available for this turn");
+
+      // input_image with file_id only -> 400
+      const badImg = await fetch(`http://127.0.0.1:${handle.port}/v1/responses`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          model: "grok-4.7",
+          input: [
+            {
+              role: "user",
+              content: [{ type: "input_image", file_id: "file-123" }],
+            },
+          ],
+        }),
+      });
+      expect(badImg.status).toBe(400);
+      expect(((await badImg.json()) as { error: { param: string } }).error.param).toBe("input");
+    } finally {
+      await handle.close();
+    }
+  });
+
+  it("unwraps text envelope identically in no-tools streaming and JSON modes", async () => {
+    const { profile, store, token } = tempProfile();
+    const adapter = new MockSdkAdapter({
+      responder: () => JSON.stringify({ text: "Unwrapped hello" }),
+      chunksFor: (t) => [t.slice(0, 12), t.slice(12)],
+    });
+    const handle = await createHttpServer({ profile, adapter, tokenStore: store });
+    try {
+      const rJson = await fetch(`http://127.0.0.1:${handle.port}/v1/responses`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ model: "grok-4.7", input: "hi" }),
+      });
+      const j = (await rJson.json()) as { output: Array<{ content: Array<{ text: string }> }> };
+      expect(j.output[0]?.content[0]?.text).toBe("Unwrapped hello");
+
+      const rStream = await fetch(`http://127.0.0.1:${handle.port}/v1/responses`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ model: "grok-4.7", stream: true, input: "hi" }),
+      });
+      const evs = parseResponsesSse(await rStream.text());
+      const deltas = evs
+        .filter((e) => e.event === "response.output_text.delta")
+        .map((e) => String(e.data.delta))
+        .join("");
+      const doneEv = evs.find((e) => e.event === "response.output_text.done");
+      expect(deltas).toBe("Unwrapped hello");
+      expect(doneEv?.data.text).toBe("Unwrapped hello");
+    } finally {
+      await handle.close();
+    }
+  });
+
+  it("shares maxConcurrent between /v1/chat/completions and /v1/responses", async () => {
+    const { profile, store, token } = tempProfile();
+    profile.maxConcurrent = 1;
+    let releaseFirst!: () => void;
+    const firstHold = new Promise<void>((r) => {
+      releaseFirst = r;
+    });
+    let firstStarted!: () => void;
+    const firstStartedP = new Promise<void>((r) => {
+      firstStarted = r;
+    });
+    const adapter = new MockSdkAdapter({ responder: () => "done" });
+    const origComplete = adapter.complete.bind(adapter);
+    adapter.complete = async (req) => {
+      firstStarted();
+      await firstHold;
+      return origComplete(req);
+    };
+    const handle = await createHttpServer({ profile, adapter, tokenStore: store });
+    try {
+      const pChat = fetch(`http://127.0.0.1:${handle.port}/v1/chat/completions`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          model: "grok-4.7",
+          messages: [{ role: "user", content: "hold" }],
+        }),
+      });
+      await firstStartedP;
+
+      const rResp = await fetch(`http://127.0.0.1:${handle.port}/v1/responses`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ model: "grok-4.7", input: "blocked" }),
+      });
+      expect(rResp.status).toBe(503);
+
+      releaseFirst();
+      const chatRes = await pChat;
+      expect(chatRes.status).toBe(200);
+    } finally {
+      await handle.close();
+    }
+  });
 });

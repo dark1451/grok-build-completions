@@ -33,10 +33,12 @@ import {
 import { toOpenAIResponsesUsage } from "../openai/usage.js";
 import type { ResolvedProfile } from "../types/profile.js";
 import { ServerError } from "./chat-handler.js";
+import { ConcurrencyLimiter } from "./concurrency.js";
 import type {
   OpenAIResponseObject,
   ResponseOutputItem,
   ResponseSessionStore,
+  SessionPromptState,
 } from "./response-store.js";
 
 export interface ResponsesCreateRequest {
@@ -70,7 +72,9 @@ export interface ResponsesCreateRequest {
 }
 
 interface NormalizedResponsesRequest {
+  inputText: string;
   promptText: string;
+  sessionState: SessionPromptState;
   images: ParsedImage[];
   instructions: string | null;
   tools: ToolDefinition[];
@@ -382,7 +386,21 @@ function appendResponseContent(content: unknown, lines: string[], images: Parsed
             ? part.image_url.url
             : undefined;
       if (!rawUrl) {
-        continue;
+        if (part.file_id !== undefined) {
+          throw new ServerError(
+            400,
+            "invalid_request_error",
+            "input_image with file_id is not supported; provide a data: image_url",
+            "input",
+            "unsupported_parameter",
+          );
+        }
+        throw new ServerError(
+          400,
+          "invalid_request_error",
+          "input_image requires an image_url",
+          "input",
+        );
       }
       if (isHttpImageUrl(rawUrl)) {
         throw new ServerError(
@@ -496,6 +514,15 @@ export function validateResponsesRequest(body: ResponsesCreateRequest): Normaliz
     throw new ServerError(400, "invalid_request_error", "store must be a boolean", "store");
   }
   const store = body.store !== false;
+  if (previousResponseId && !store) {
+    throw new ServerError(
+      400,
+      "invalid_request_error",
+      "store: false cannot be combined with previous_response_id",
+      "store",
+      "unsupported_parameter",
+    );
+  }
 
   if (body.parallel_tool_calls !== undefined && typeof body.parallel_tool_calls !== "boolean") {
     throw new ServerError(
@@ -512,26 +539,31 @@ export function validateResponsesRequest(body: ResponsesCreateRequest): Normaliz
   const effectiveTools = toolChoice === "none" ? [] : tools;
   const { format: responseFormat, rawFormat: rawTextFormat } = parseResponsesTextFormat(body.text);
 
-  const builtInput = parseResponsesInput(body.input, instructions);
-  const parts: string[] = [builtInput.text];
-  if (effectiveTools.length > 0) {
-    parts.push("");
-    parts.push("Available tools (JSON Schema):");
-    parts.push(JSON.stringify(effectiveTools));
-    parts.push("");
-    parts.push(buildToolInstructions({ parallelToolCalls, toolChoice }));
-  }
-  if (responseFormat) {
-    parts.push("");
-    parts.push(
-      effectiveTools.length === 0
-        ? responseFormatInstructions(responseFormat)
-        : `If you answer in plain text, the "text" field must contain a JSON string satisfying: ${responseFormatInstructions(responseFormat)}`,
-    );
-  }
+  const builtInput = parseResponsesInput(body.input, null);
+  const sessionState: SessionPromptState = {
+    instructions,
+    toolsSignature:
+      effectiveTools.length > 0
+        ? JSON.stringify({ tools: effectiveTools, toolChoice, parallelToolCalls })
+        : "",
+    hadTools: effectiveTools.length > 0,
+    responseFormatSignature: responseFormat ? JSON.stringify(responseFormat) : "",
+  };
+  const promptText = buildTurnPrompt(
+    builtInput.text,
+    instructions,
+    effectiveTools,
+    parallelToolCalls,
+    toolChoice,
+    responseFormat,
+    sessionState,
+    null,
+  );
 
   return {
-    promptText: parts.join("\n").trim(),
+    inputText: builtInput.text,
+    promptText,
+    sessionState,
     images: builtInput.images,
     instructions,
     tools,
@@ -551,6 +583,60 @@ export function validateResponsesRequest(body: ResponsesCreateRequest): Normaliz
     topP: typeof body.top_p === "number" ? body.top_p : 1,
     truncation: typeof body.truncation === "string" ? body.truncation : "disabled",
   };
+}
+
+function buildTurnPrompt(
+  inputText: string,
+  instructions: string | null,
+  effectiveTools: ToolDefinition[],
+  parallelToolCalls: boolean,
+  toolChoice: NormalizedToolChoice,
+  responseFormat: NormalizedResponseFormat | null,
+  nextState: SessionPromptState,
+  prevState: SessionPromptState | null,
+): string {
+  const parts: string[] = [];
+
+  if (instructions && (!prevState || instructions !== prevState.instructions)) {
+    parts.push("[SYSTEM]");
+    parts.push(instructions);
+    parts.push("");
+  }
+
+  parts.push(inputText);
+
+  if (effectiveTools.length > 0) {
+    if (!prevState || nextState.toolsSignature !== prevState.toolsSignature) {
+      parts.push("");
+      parts.push("Available tools (JSON Schema):");
+      parts.push(JSON.stringify(effectiveTools));
+      parts.push("");
+      parts.push(buildToolInstructions({ parallelToolCalls, toolChoice }));
+    }
+  } else if (prevState?.hadTools) {
+    parts.push("");
+    parts.push("[SYSTEM]");
+    parts.push(
+      "No tools are available for this turn. Respond with plain text only and do not wrap your answer in a tool call JSON envelope.",
+    );
+  }
+
+  if (responseFormat) {
+    if (!prevState || nextState.responseFormatSignature !== prevState.responseFormatSignature) {
+      parts.push("");
+      parts.push(
+        effectiveTools.length === 0
+          ? responseFormatInstructions(responseFormat)
+          : `If you answer in plain text, the "text" field must contain a JSON string satisfying: ${responseFormatInstructions(responseFormat)}`,
+      );
+    }
+  } else if (prevState && prevState.responseFormatSignature !== "") {
+    parts.push("");
+    parts.push("[SYSTEM]");
+    parts.push("No structured JSON response format is required for this turn. Respond normally.");
+  }
+
+  return parts.join("\n").trim();
 }
 
 class ResponsesSseWriter {
@@ -722,7 +808,7 @@ function makeFunctionCallItems(calls: ParsedToolCallItem[]): ResponseOutputItem[
 }
 
 export class ResponsesHandler {
-  private inflight = 0;
+  private readonly limiter: ConcurrencyLimiter;
 
   constructor(
     private readonly profile: ResolvedProfile,
@@ -730,10 +816,12 @@ export class ResponsesHandler {
     private readonly apiKey: string,
     private readonly log: JsonLogger,
     private readonly store: ResponseSessionStore,
-  ) {}
+    limiter?: ConcurrencyLimiter,
+  ) {
+    this.limiter = limiter ?? new ConcurrencyLimiter(profile.maxConcurrent);
+  }
 
-  private assertModelAllowed(body: ResponsesCreateRequest): void {
-    const requested = body.model ?? this.profile.model;
+  private assertModelNameAllowed(requested: string): void {
     if (!isModelAllowed(requested, this.profile.allowedModels)) {
       throw new ServerError(
         400,
@@ -746,15 +834,45 @@ export class ResponsesHandler {
   }
 
   private async resolveSession(
+    body: ResponsesCreateRequest,
     norm: NormalizedResponsesRequest,
-    modelId: string,
+    resolvedModelId: string,
     modelParams: Record<string, unknown> | undefined,
+    tokenId: string,
     signal: AbortSignal,
-  ): Promise<{ session: SdkSession | null; continuedFromId: string | null }> {
+  ): Promise<{
+    session: SdkSession | null;
+    continuedFromId: string | null;
+    effectiveModelId: string;
+    prevState: SessionPromptState | null;
+  }> {
     if (norm.previousResponseId) {
-      const acq = await this.store.acquireForContinuation(norm.previousResponseId);
+      const acq = await this.store.acquireForContinuation(norm.previousResponseId, tokenId);
       if (acq.status === "ok") {
-        return { session: acq.session, continuedFromId: norm.previousResponseId };
+        const sessionModelId = acq.entry.modelId;
+        if (body.model !== undefined && resolvedModelId !== sessionModelId) {
+          this.store.releaseContinuation(norm.previousResponseId, false);
+          throw new ServerError(
+            400,
+            "invalid_request_error",
+            `Cannot change model when continuing a response (session uses '${sessionModelId}', requested '${resolvedModelId}')`,
+            "model",
+          );
+        }
+        if (body.model === undefined) {
+          try {
+            this.assertModelNameAllowed(sessionModelId);
+          } catch (err) {
+            this.store.releaseContinuation(norm.previousResponseId, false);
+            throw err;
+          }
+        }
+        return {
+          session: acq.session,
+          continuedFromId: norm.previousResponseId,
+          effectiveModelId: sessionModelId,
+          prevState: acq.entry.sessionState,
+        };
       }
       if (acq.status === "not_found") {
         throw new ServerError(
@@ -782,15 +900,25 @@ export class ResponsesHandler {
     }
     if (norm.store && this.adapter.createSession) {
       const session = await this.adapter.createSession({
-        modelId,
+        modelId: resolvedModelId,
         modelParams,
         cwd: this.profile.stateDir,
         apiKey: this.apiKey,
         signal,
       });
-      return { session, continuedFromId: null };
+      return {
+        session,
+        continuedFromId: null,
+        effectiveModelId: resolvedModelId,
+        prevState: null,
+      };
     }
-    return { session: null, continuedFromId: null };
+    return {
+      session: null,
+      continuedFromId: null,
+      effectiveModelId: resolvedModelId,
+      prevState: null,
+    };
   }
 
   private runComplete(
@@ -804,45 +932,102 @@ export class ResponsesHandler {
     return session ? session.streamCompletion(req) : this.adapter.streamCompletion(req);
   }
 
+  private buildRepairPrompt(
+    session: SdkSession | null,
+    initialPrompt: string,
+    repairNote: string,
+  ): string {
+    return session ? repairNote : `${initialPrompt}\n\n${repairNote}`;
+  }
+
+  private async cleanupFailedSession(
+    session: SdkSession | null,
+    continuedFromId: string | null,
+    sessionTurnSent: boolean,
+  ): Promise<void> {
+    if (continuedFromId) {
+      if (sessionTurnSent) {
+        // The live session history now contains a failed/aborted turn; detach and dispose it.
+        this.store.releaseContinuation(continuedFromId, true);
+        if (session) {
+          await session.dispose().catch(() => undefined);
+        }
+      } else {
+        const parentStillExists = this.store.releaseContinuation(continuedFromId, false);
+        if (!parentStillExists && session) {
+          await session.dispose().catch(() => undefined);
+        }
+      }
+    } else if (session) {
+      await session.dispose().catch(() => undefined);
+    }
+  }
+
   async handle(
     body: ResponsesCreateRequest,
-    options: { requestId: string; signal: AbortSignal },
+    options: { requestId: string; signal: AbortSignal; tokenId?: string },
   ): Promise<OpenAIResponseObject> {
-    if (this.inflight >= this.profile.maxConcurrent) {
-      throw new ServerError(503, "server_error", "Too many concurrent requests");
-    }
-    this.assertModelAllowed(body);
+    const tokenId = options.tokenId ?? "default";
     const norm = validateResponsesRequest(body);
-    const { id: modelId, params: modelParams } = resolveModelId(
+    if (body.model !== undefined || !norm.previousResponseId) {
+      this.assertModelNameAllowed(body.model ?? this.profile.model);
+    }
+    const { id: resolvedModelId, params: modelParams } = resolveModelId(
       body.model,
       this.profile.model,
       this.profile.modelMap,
     );
 
-    const { session, continuedFromId } = await this.resolveSession(
-      norm,
-      modelId,
-      modelParams,
-      options.signal,
-    );
+    if (!this.limiter.tryAcquire()) {
+      throw new ServerError(503, "server_error", "Too many concurrent requests");
+    }
 
-    this.inflight++;
-    const started = Date.now();
-    const responseId = `resp_${crypto.randomBytes(12).toString("hex")}`;
-    const createdAt = Math.floor(Date.now() / 1000);
+    let session: SdkSession | null = null;
+    let continuedFromId: string | null = null;
     let transferred = false;
+    let sessionTurnSent = false;
 
     try {
-      let prompt = norm.promptText;
+      const resolved = await this.resolveSession(
+        body,
+        norm,
+        resolvedModelId,
+        modelParams,
+        tokenId,
+        options.signal,
+      );
+      session = resolved.session;
+      continuedFromId = resolved.continuedFromId;
+      const modelId = resolved.effectiveModelId;
+
+      const started = Date.now();
+      const responseId = `resp_${crypto.randomBytes(12).toString("hex")}`;
+      const createdAt = Math.floor(Date.now() / 1000);
+
+      const initialPrompt = buildTurnPrompt(
+        norm.inputText,
+        norm.instructions,
+        norm.effectiveTools,
+        norm.parallelToolCalls,
+        norm.toolChoice,
+        norm.responseFormat,
+        norm.sessionState,
+        resolved.prevState,
+      );
+      let prompt = initialPrompt;
+      let attemptImages = norm.images;
       let lastError = "Failed to get valid output";
       let lastUsage: TokenUsageSummary | undefined;
       const maxAttempts = this.profile.maxRepairRetries + 1;
 
       for (let attempt = 0; attempt < maxAttempts; attempt++) {
+        if (session) {
+          sessionTurnSent = true;
+        }
         const result = await this.runComplete(session, {
           prompt,
           tools: norm.effectiveTools,
-          images: norm.images,
+          images: attemptImages,
           modelId,
           modelParams,
           maxOutputTokens: norm.maxOutputTokens,
@@ -859,7 +1044,12 @@ export class ResponsesHandler {
             const checked = validateResponseFormatOutput(textOut, norm.responseFormat);
             if (!checked.ok) {
               lastError = checked.error;
-              prompt = `${norm.promptText}\n\nPrevious response failed validation: ${lastError}. ${responseFormatInstructions(norm.responseFormat)}`;
+              prompt = this.buildRepairPrompt(
+                session,
+                initialPrompt,
+                `Previous response failed validation: ${lastError}. ${responseFormatInstructions(norm.responseFormat)}`,
+              );
+              if (session) attemptImages = [];
               continue;
             }
             textOut = checked.text;
@@ -881,7 +1071,15 @@ export class ResponsesHandler {
             lastUsage,
             isIncomplete,
           );
-          await this.commitSession(resp, session, continuedFromId, modelId, norm.store);
+          await this.commitSession(
+            resp,
+            session,
+            continuedFromId,
+            modelId,
+            tokenId,
+            norm.sessionState,
+            norm.store,
+          );
           transferred = true;
           this.log.info("responses create", {
             requestId: options.requestId,
@@ -900,7 +1098,12 @@ export class ResponsesHandler {
         );
         if ("error" in parsed) {
           lastError = parsed.error;
-          prompt = `${norm.promptText}\n\nPrevious response failed validation: ${lastError}. Respond with a single valid JSON object matching the required format.`;
+          prompt = this.buildRepairPrompt(
+            session,
+            initialPrompt,
+            `Previous response failed validation: ${lastError}. Respond with a single valid JSON object matching the required format.`,
+          );
+          if (session) attemptImages = [];
           continue;
         }
         if (parsed.kind === "text") {
@@ -909,7 +1112,12 @@ export class ResponsesHandler {
             const checked = validateResponseFormatOutput(textOut, norm.responseFormat);
             if (!checked.ok) {
               lastError = checked.error;
-              prompt = `${norm.promptText}\n\nPrevious response failed validation: ${lastError}. ${responseFormatInstructions(norm.responseFormat)}`;
+              prompt = this.buildRepairPrompt(
+                session,
+                initialPrompt,
+                `Previous response failed validation: ${lastError}. ${responseFormatInstructions(norm.responseFormat)}`,
+              );
+              if (session) attemptImages = [];
               continue;
             }
             textOut = checked.text;
@@ -926,7 +1134,15 @@ export class ResponsesHandler {
             lastUsage,
             isIncomplete,
           );
-          await this.commitSession(resp, session, continuedFromId, modelId, norm.store);
+          await this.commitSession(
+            resp,
+            session,
+            continuedFromId,
+            modelId,
+            tokenId,
+            norm.sessionState,
+            norm.store,
+          );
           transferred = true;
           return resp;
         }
@@ -941,7 +1157,15 @@ export class ResponsesHandler {
           lastUsage,
           false,
         );
-        await this.commitSession(resp, session, continuedFromId, modelId, norm.store);
+        await this.commitSession(
+          resp,
+          session,
+          continuedFromId,
+          modelId,
+          tokenId,
+          norm.sessionState,
+          norm.store,
+        );
         transferred = true;
         return resp;
       }
@@ -949,52 +1173,72 @@ export class ResponsesHandler {
       throw new ServerError(502, "api_error", lastError);
     } finally {
       if (!transferred) {
-        if (continuedFromId) {
-          this.store.releaseContinuation(continuedFromId, false);
-        } else if (session) {
-          await session.dispose().catch(() => undefined);
-        }
+        await this.cleanupFailedSession(session, continuedFromId, sessionTurnSent);
       }
-      this.inflight--;
+      this.limiter.release();
     }
   }
 
   async handleStream(
     body: ResponsesCreateRequest,
-    options: { requestId: string; signal: AbortSignal },
+    options: { requestId: string; signal: AbortSignal; tokenId?: string },
     res: ServerResponse,
   ): Promise<void> {
-    if (this.inflight >= this.profile.maxConcurrent) {
-      throw new ServerError(503, "server_error", "Too many concurrent requests");
-    }
-    this.assertModelAllowed(body);
+    const tokenId = options.tokenId ?? "default";
     const norm = validateResponsesRequest(body);
-    const { id: modelId, params: modelParams } = resolveModelId(
+    if (body.model !== undefined || !norm.previousResponseId) {
+      this.assertModelNameAllowed(body.model ?? this.profile.model);
+    }
+    const { id: resolvedModelId, params: modelParams } = resolveModelId(
       body.model,
       this.profile.model,
       this.profile.modelMap,
     );
 
-    const { session, continuedFromId } = await this.resolveSession(
-      norm,
-      modelId,
-      modelParams,
-      options.signal,
-    );
+    if (!this.limiter.tryAcquire()) {
+      throw new ServerError(503, "server_error", "Too many concurrent requests");
+    }
 
-    this.inflight++;
-    const responseId = `resp_${crypto.randomBytes(12).toString("hex")}`;
-    const createdAt = Math.floor(Date.now() / 1000);
-    const baseResp = buildBaseResponse(responseId, createdAt, modelId, norm);
+    let session: SdkSession | null = null;
+    let continuedFromId: string | null = null;
     let writer: ResponsesSseWriter | undefined;
+    let baseResp: OpenAIResponseObject | undefined;
     let transferred = false;
+    let sessionTurnSent = false;
 
     try {
+      const resolved = await this.resolveSession(
+        body,
+        norm,
+        resolvedModelId,
+        modelParams,
+        tokenId,
+        options.signal,
+      );
+      session = resolved.session;
+      continuedFromId = resolved.continuedFromId;
+      const modelId = resolved.effectiveModelId;
+
+      const responseId = `resp_${crypto.randomBytes(12).toString("hex")}`;
+      const createdAt = Math.floor(Date.now() / 1000);
+      baseResp = buildBaseResponse(responseId, createdAt, modelId, norm);
+
       writer = ResponsesSseWriter.begin(res);
       writer.emit("response.created", { response: baseResp });
       writer.emit("response.in_progress", { response: baseResp });
 
-      let prompt = norm.promptText;
+      const initialPrompt = buildTurnPrompt(
+        norm.inputText,
+        norm.instructions,
+        norm.effectiveTools,
+        norm.parallelToolCalls,
+        norm.toolChoice,
+        norm.responseFormat,
+        norm.sessionState,
+        resolved.prevState,
+      );
+      let prompt = initialPrompt;
+      let attemptImages = norm.images;
       let lastError = "Failed to get valid output";
       let lastUsage: TokenUsageSummary | undefined;
       const maxAttempts = this.profile.maxRepairRetries + 1;
@@ -1007,6 +1251,7 @@ export class ResponsesHandler {
         let rawText = "";
         let envelopeStreamed = "";
         let plainForwarded = 0;
+        let streamedText = "";
         let msgStarted = false;
         const msgId = `msg_${crypto.randomBytes(12).toString("hex")}`;
         let nativeToolCalls: CompletionResult["nativeToolCalls"];
@@ -1036,6 +1281,7 @@ export class ResponsesHandler {
         const emitTextDelta = (delta: string): void => {
           if (!delta || !writer) return;
           startTextItem();
+          streamedText += delta;
           writer.emit("response.output_text.delta", {
             item_id: msgId,
             output_index: 0,
@@ -1044,10 +1290,13 @@ export class ResponsesHandler {
           });
         };
 
+        if (session) {
+          sessionTurnSent = true;
+        }
         const iter = this.runStream(session, {
           prompt,
           tools: norm.effectiveTools,
-          images: norm.images,
+          images: attemptImages,
           modelId,
           modelParams,
           maxOutputTokens: norm.maxOutputTokens,
@@ -1056,16 +1305,15 @@ export class ResponsesHandler {
           signal: options.signal,
         });
 
-        let step = await iter.next();
-        while (!step.done) {
-          options.signal.throwIfAborted();
-          const delta = step.value.delta;
-          rawText += delta;
-          if (!mustBuffer) {
-            if (norm.effectiveTools.length === 0) {
-              emitTextDelta(delta);
-              plainForwarded += delta.length;
-            } else {
+        let iterDone = false;
+        let finalStepValue: CompletionResult | undefined;
+        try {
+          let step = await iter.next();
+          while (!step.done) {
+            options.signal.throwIfAborted();
+            const delta = step.value.delta;
+            rawText += delta;
+            if (!mustBuffer) {
               const scan = scanToolEnvelope(rawText);
               if (scan.kind === "text") {
                 const newPart = scan.text.slice(envelopeStreamed.length);
@@ -1081,41 +1329,53 @@ export class ResponsesHandler {
                 }
               }
             }
+            step = await iter.next();
           }
-          step = await iter.next();
+          iterDone = true;
+          finalStepValue = step.value;
+        } finally {
+          if (!iterDone) {
+            await iter.return?.(undefined as never).catch(() => undefined);
+          }
         }
 
-        if (step.value) {
-          if (step.value.text) rawText = step.value.text;
-          nativeToolCalls = step.value.nativeToolCalls;
-          lastUsage = step.value.usage ?? lastUsage;
-          sdkFinishReason = step.value.finishReason;
+        if (finalStepValue) {
+          if (finalStepValue.text) rawText = finalStepValue.text;
+          nativeToolCalls = finalStepValue.nativeToolCalls;
+          lastUsage = finalStepValue.usage ?? lastUsage;
+          sdkFinishReason = finalStepValue.finishReason;
         }
         const isIncomplete = sdkFinishReason === "length";
 
         const finishTextStream = async (finalText: string): Promise<void> => {
           if (!writer) return;
+          let resolvedText = finalText;
           if (!msgStarted) {
             startTextItem();
-            if (finalText) {
-              emitTextDelta(finalText);
+            if (resolvedText) {
+              emitTextDelta(resolvedText);
             }
-          } else if (plainForwarded === 0 && finalText.length > envelopeStreamed.length) {
-            emitTextDelta(finalText.slice(envelopeStreamed.length));
+          } else if (resolvedText.startsWith(streamedText)) {
+            if (resolvedText.length > streamedText.length) {
+              emitTextDelta(resolvedText.slice(streamedText.length));
+            }
+          } else {
+            // Keep done/stored text consistent with already emitted deltas.
+            resolvedText = streamedText;
           }
           const itemStatus = isIncomplete ? "incomplete" : "completed";
-          const item = makeTextOutputItem(msgId, finalText, itemStatus);
+          const item = makeTextOutputItem(msgId, resolvedText, itemStatus);
           writer.emit("response.output_text.done", {
             item_id: msgId,
             output_index: 0,
             content_index: 0,
-            text: finalText,
+            text: resolvedText,
           });
           writer.emit("response.content_part.done", {
             item_id: msgId,
             output_index: 0,
             content_index: 0,
-            part: { type: "output_text", text: finalText, annotations: [] },
+            part: { type: "output_text", text: resolvedText, annotations: [] },
           });
           writer.emit("response.output_item.done", { output_index: 0, item });
           const finalResp = this.finalizeResponse(
@@ -1124,7 +1384,15 @@ export class ResponsesHandler {
             lastUsage,
             isIncomplete,
           );
-          await this.commitSession(finalResp, session, continuedFromId, modelId, norm.store);
+          await this.commitSession(
+            finalResp,
+            session,
+            continuedFromId,
+            modelId,
+            tokenId,
+            norm.sessionState,
+            norm.store,
+          );
           transferred = true;
           writer.emit(isIncomplete ? "response.incomplete" : "response.completed", {
             response: finalResp,
@@ -1137,13 +1405,25 @@ export class ResponsesHandler {
             const checked = validateResponseFormatOutput(rawText, norm.responseFormat);
             if (!checked.ok) {
               lastError = checked.error;
-              prompt = `${norm.promptText}\n\nPrevious response failed validation: ${lastError}. ${responseFormatInstructions(norm.responseFormat)}`;
+              prompt = this.buildRepairPrompt(
+                session,
+                initialPrompt,
+                `Previous response failed validation: ${lastError}. ${responseFormatInstructions(norm.responseFormat)}`,
+              );
+              if (session) attemptImages = [];
               continue;
             }
             await finishTextStream(checked.text);
             return;
           }
-          await finishTextStream(rawText);
+          let textOut = rawText;
+          if (plainForwarded === 0) {
+            const plainParsed = parseModelOutput(rawText, []);
+            if ("kind" in plainParsed && plainParsed.kind === "text") {
+              textOut = plainParsed.text;
+            }
+          }
+          await finishTextStream(textOut);
           return;
         }
 
@@ -1159,7 +1439,12 @@ export class ResponsesHandler {
             return;
           }
           lastError = parsed.error;
-          prompt = `${norm.promptText}\n\nPrevious response failed validation: ${lastError}. Respond with a single valid JSON object matching the required format.`;
+          prompt = this.buildRepairPrompt(
+            session,
+            initialPrompt,
+            `Previous response failed validation: ${lastError}. Respond with a single valid JSON object matching the required format.`,
+          );
+          if (session) attemptImages = [];
           continue;
         }
         if (parsed.kind === "text") {
@@ -1168,7 +1453,12 @@ export class ResponsesHandler {
             const checked = validateResponseFormatOutput(textOut, norm.responseFormat);
             if (!checked.ok) {
               lastError = checked.error;
-              prompt = `${norm.promptText}\n\nPrevious response failed validation: ${lastError}. ${responseFormatInstructions(norm.responseFormat)}`;
+              prompt = this.buildRepairPrompt(
+                session,
+                initialPrompt,
+                `Previous response failed validation: ${lastError}. ${responseFormatInstructions(norm.responseFormat)}`,
+              );
+              if (session) attemptImages = [];
               continue;
             }
             textOut = checked.text;
@@ -1186,6 +1476,28 @@ export class ResponsesHandler {
           );
           return;
         }
+
+        const outputItems: ResponseOutputItem[] = [];
+        let outputOffset = 0;
+        if (msgStarted) {
+          const msgItem = makeTextOutputItem(msgId, streamedText, "completed");
+          writer.emit("response.output_text.done", {
+            item_id: msgId,
+            output_index: 0,
+            content_index: 0,
+            text: streamedText,
+          });
+          writer.emit("response.content_part.done", {
+            item_id: msgId,
+            output_index: 0,
+            content_index: 0,
+            part: { type: "output_text", text: streamedText, annotations: [] },
+          });
+          writer.emit("response.output_item.done", { output_index: 0, item: msgItem });
+          outputItems.push(msgItem);
+          outputOffset = 1;
+        }
+
         const calls =
           parsed.kind === "tool"
             ? [{ name: parsed.name, arguments: parsed.arguments }]
@@ -1193,29 +1505,39 @@ export class ResponsesHandler {
         const fcItems = makeFunctionCallItems(calls);
         for (let i = 0; i < fcItems.length; i++) {
           const item = fcItems[i] as Extract<ResponseOutputItem, { type: "function_call" }>;
+          const outIdx = outputOffset + i;
           writer.emit("response.output_item.added", {
-            output_index: i,
+            output_index: outIdx,
             item: { ...item, status: "in_progress", arguments: "" },
           });
           writer.emit("response.function_call_arguments.delta", {
             item_id: item.id,
-            output_index: i,
+            output_index: outIdx,
             delta: item.arguments,
           });
           writer.emit("response.function_call_arguments.done", {
             item_id: item.id,
-            output_index: i,
+            output_index: outIdx,
             arguments: item.arguments,
           });
-          writer.emit("response.output_item.done", { output_index: i, item });
+          writer.emit("response.output_item.done", { output_index: outIdx, item });
         }
+        outputItems.push(...fcItems);
         const finalResp = this.finalizeResponse(
           buildBaseResponse(responseId, createdAt, modelId, norm),
-          fcItems,
+          outputItems,
           lastUsage,
           false,
         );
-        await this.commitSession(finalResp, session, continuedFromId, modelId, norm.store);
+        await this.commitSession(
+          finalResp,
+          session,
+          continuedFromId,
+          modelId,
+          tokenId,
+          norm.sessionState,
+          norm.store,
+        );
         transferred = true;
         writer.emit("response.completed", { response: finalResp });
         writer.end();
@@ -1224,7 +1546,7 @@ export class ResponsesHandler {
 
       this.emitFailed(writer, baseResp, "api_error", lastError);
     } catch (err) {
-      if (writer) {
+      if (writer && baseResp) {
         if (options.signal.aborted && (res.destroyed || res.writableEnded)) {
           res.end();
         } else {
@@ -1245,13 +1567,9 @@ export class ResponsesHandler {
       throw err;
     } finally {
       if (!transferred) {
-        if (continuedFromId) {
-          this.store.releaseContinuation(continuedFromId, false);
-        } else if (session) {
-          await session.dispose().catch(() => undefined);
-        }
+        await this.cleanupFailedSession(session, continuedFromId, sessionTurnSent);
       }
-      this.inflight--;
+      this.limiter.release();
     }
   }
 
@@ -1292,13 +1610,15 @@ export class ResponsesHandler {
     session: SdkSession | null,
     continuedFromId: string | null,
     modelId: string,
+    ownerTokenId: string,
+    sessionState: SessionPromptState,
     shouldStore: boolean,
   ): Promise<void> {
     if (shouldStore) {
       if (continuedFromId) {
         this.store.releaseContinuation(continuedFromId, true);
       }
-      await this.store.save(response, session, modelId);
+      await this.store.save(response, session, modelId, ownerTokenId, sessionState);
     } else {
       if (continuedFromId) {
         this.store.releaseContinuation(continuedFromId, true);

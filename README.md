@@ -99,7 +99,7 @@ curl -sS http://127.0.0.1:47831/v1/chat/completions \
 ### `POST /v1/responses` (`GET /v1/responses/{id}`, `DELETE /v1/responses/{id}`)
 
 - **지원:** `model`, `input`(문자열 또는 `message`·`input_text`·`output_text`·`input_image(data:)`·`function_call`·`function_call_output` 항목 배열), `instructions`, `tools`(`type: "function"`), `tool_choice`, `parallel_tool_calls`, `max_output_tokens`, `text.format`(`text`, `json_object`, `json_schema`), `previous_response_id`(메모리 내 SDK 에이전트 세션 유지, 유휴 15분 TTL / 최대 64개, 만료·삭제·종료 시 `Agent.delete`로 정리, 알 수 없는 ID는 HTTP 404), `store`(`false`면 미저장 및 즉시 정리), `stream`(`response.created`, `response.output_text.delta`, `response.function_call_arguments.delta`, `response.completed` 등 시맨틱 SSE 이벤트).
-- **400 오류로 거부:** `background: true`, `top_logprobs`, `include`의 logprobs, `audio`, `function` 이외의 내장 도구(`web_search`, `file_search` 등), `input_audio`/`input_file`.
+- **400 오류로 거부:** `background: true`, `top_logprobs`, `include`의 logprobs, `audio`, `function` 이외의 내장 도구(`web_search`, `file_search` 등), `input_audio`/`input_file`, `file_id`만 있는 `input_image`, `previous_response_id`와 `store: false`의 조합, 이어받기 중 모델 변경.
 - **수용 후 무시:** `temperature`, `top_p`, `metadata`, `user`, `truncation`, `reasoning`, `service_tier`, `prompt_cache_key`, `safety_identifier`, `max_tool_calls`.
 
 ## 클라이언트 연결
