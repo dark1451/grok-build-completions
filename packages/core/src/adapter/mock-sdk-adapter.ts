@@ -4,6 +4,7 @@ import type {
   CompletionStreamDelta,
   ModelInfo,
   SdkAdapter,
+  TokenUsageSummary,
 } from "./types.js";
 
 export interface MockSdkAdapterOptions {
@@ -19,6 +20,10 @@ export interface MockSdkAdapterOptions {
     req: CompletionRequest,
     callIndex: number,
   ) => CompletionResult["nativeToolCalls"];
+  /** Token usage to report, per call (attempt) index. */
+  usageFor?: (req: CompletionRequest, callIndex: number) => TokenUsageSummary | undefined;
+  /** Finish reason to report, per call (attempt) index. */
+  finishReasonFor?: (req: CompletionRequest, callIndex: number) => CompletionResult["finishReason"];
 }
 
 const defaultChunks = (text: string): string[] => {
@@ -56,6 +61,8 @@ export class MockSdkAdapter implements SdkAdapter {
   private readonly chunksFor: (text: string) => string[];
   readonly onAbort?: () => void;
   private readonly nativeToolCallsFor?: MockSdkAdapterOptions["nativeToolCallsFor"];
+  private readonly usageFor?: MockSdkAdapterOptions["usageFor"];
+  private readonly finishReasonFor?: MockSdkAdapterOptions["finishReasonFor"];
   calls = 0;
 
   constructor(
@@ -69,6 +76,8 @@ export class MockSdkAdapter implements SdkAdapter {
       this.chunksFor = defaultChunks;
       this.onAbort = undefined;
       this.nativeToolCallsFor = undefined;
+      this.usageFor = undefined;
+      this.finishReasonFor = undefined;
       return;
     }
     const options = modelsOrOptions;
@@ -78,6 +87,8 @@ export class MockSdkAdapter implements SdkAdapter {
     this.chunksFor = options.chunksFor ?? defaultChunks;
     this.onAbort = options.onAbort;
     this.nativeToolCallsFor = options.nativeToolCallsFor;
+    this.usageFor = options.usageFor;
+    this.finishReasonFor = options.finishReasonFor;
   }
 
   async listModels(): Promise<ModelInfo[]> {
@@ -109,11 +120,18 @@ export class MockSdkAdapter implements SdkAdapter {
     try {
       const text = this.responder(request);
       const native = this.nativeToolCallsFor?.(request, callIndex);
+      const usage = this.usageFor?.(request, callIndex);
+      const finishReason = this.finishReasonFor?.(request, callIndex);
       for (const chunk of this.chunksFor(text)) {
         await sleep(this.chunkDelayMs, signal);
         yield { delta: chunk };
       }
-      return native && native.length > 0 ? { text, nativeToolCalls: native } : { text };
+      return {
+        text,
+        ...(native && native.length > 0 ? { nativeToolCalls: native } : {}),
+        ...(usage ? { usage } : {}),
+        ...(finishReason ? { finishReason } : {}),
+      };
     } finally {
       signal?.removeEventListener("abort", onSignalAbort);
     }

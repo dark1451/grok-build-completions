@@ -96,7 +96,12 @@ export class CursorSdkAdapter implements SdkAdapter {
             mimeType: img.mimeType,
           })),
         },
-        { signal: request.signal },
+        {
+          signal: request.signal,
+          ...(request.maxOutputTokens !== undefined
+            ? { limits: { maxOutputTokens: request.maxOutputTokens } }
+            : {}),
+        },
       );
 
       const onAbort = (): void => {
@@ -135,12 +140,25 @@ export class CursorSdkAdapter implements SdkAdapter {
         }
 
         if (nativeToolCalls.length > 0) {
-          return { text: streamedFull, nativeToolCalls };
+          return {
+            text: streamedFull,
+            nativeToolCalls,
+            ...(run.usage ? { usage: run.usage } : {}),
+          };
         }
 
         const result = await run.wait();
         const final = result.result ?? streamedFull;
-        return { text: final };
+        const usage = result.usage ?? run.usage;
+        const finishReason =
+          result.status === "error" && result.error?.code === "run_limit_reached"
+            ? "length"
+            : undefined;
+        return {
+          text: final,
+          ...(usage ? { usage } : {}),
+          ...(finishReason ? { finishReason } : {}),
+        };
       } finally {
         request.signal?.removeEventListener("abort", onAbort);
       }
