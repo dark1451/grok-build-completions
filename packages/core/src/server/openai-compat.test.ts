@@ -29,7 +29,7 @@ function tempProfile(port: number, allowedModels?: string[]) {
         profiles: {
           default: {
             host: "127.0.0.1",
-            port,
+            port: port || 47831,
             model: "grok-4.7",
             logLevel: "error",
             ...(allowedModels ? { allowedModels } : {}),
@@ -41,7 +41,8 @@ function tempProfile(port: number, allowedModels?: string[]) {
     ),
   );
   process.env.GROK_BUILD_API_KEY = "test-key";
-  const profile = loadDefaultProfile({ configPath, port });
+  const profile = loadDefaultProfile({ configPath, port: port || 47831 });
+  profile.port = port;
   const store = new TokenStore(dir);
   const { plain } = store.create("default", "client", "12m");
   return { profile, store, token: plain };
