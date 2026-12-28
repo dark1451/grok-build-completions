@@ -86,12 +86,29 @@ export function coerceToSchema(value: unknown, schema: unknown): unknown {
     }
     return v.map((item) => coerceToSchema(item, items));
   }
-  if (isRecord(v) && isRecord(schema) && isRecord(schema.properties)) {
-    const props = schema.properties;
+  if (
+    isRecord(v) &&
+    isRecord(schema) &&
+    (isRecord(schema.properties) || isRecord(schema.patternProperties))
+  ) {
+    const props = isRecord(schema.properties) ? schema.properties : {};
+    const patterns = isRecord(schema.patternProperties) ? schema.patternProperties : {};
     const out: Record<string, unknown> = {};
     for (const [k, val] of Object.entries(v)) {
+      let coerced = Object.hasOwn(props, k) ? coerceToSchema(val, props[k]) : val;
+      for (const [pattern, sub] of Object.entries(patterns)) {
+        let re: RegExp | undefined;
+        try {
+          re = new RegExp(pattern);
+        } catch {
+          re = undefined;
+        }
+        if (re?.test(k)) {
+          coerced = coerceToSchema(coerced, sub);
+        }
+      }
       Object.defineProperty(out, k, {
-        value: Object.hasOwn(props, k) ? coerceToSchema(val, props[k]) : val,
+        value: coerced,
         enumerable: true,
         writable: true,
         configurable: true,
