@@ -14,6 +14,11 @@ export interface MockSdkAdapterOptions {
   /** Split final text into streamed chunks. */
   chunksFor?: (text: string) => string[];
   onAbort?: () => void;
+  /** Native tool calls to report, per call (attempt) index. */
+  nativeToolCallsFor?: (
+    req: CompletionRequest,
+    callIndex: number,
+  ) => CompletionResult["nativeToolCalls"];
 }
 
 const defaultChunks = (text: string): string[] => {
@@ -50,6 +55,8 @@ export class MockSdkAdapter implements SdkAdapter {
   private readonly chunkDelayMs: number;
   private readonly chunksFor: (text: string) => string[];
   readonly onAbort?: () => void;
+  private readonly nativeToolCallsFor?: MockSdkAdapterOptions["nativeToolCallsFor"];
+  calls = 0;
 
   constructor(
     modelsOrOptions: ModelInfo[] | MockSdkAdapterOptions = {},
@@ -61,6 +68,7 @@ export class MockSdkAdapter implements SdkAdapter {
       this.chunkDelayMs = 0;
       this.chunksFor = defaultChunks;
       this.onAbort = undefined;
+      this.nativeToolCallsFor = undefined;
       return;
     }
     const options = modelsOrOptions;
@@ -69,6 +77,7 @@ export class MockSdkAdapter implements SdkAdapter {
     this.chunkDelayMs = options.chunkDelayMs ?? 0;
     this.chunksFor = options.chunksFor ?? defaultChunks;
     this.onAbort = options.onAbort;
+    this.nativeToolCallsFor = options.nativeToolCallsFor;
   }
 
   async listModels(): Promise<ModelInfo[]> {
@@ -96,13 +105,15 @@ export class MockSdkAdapter implements SdkAdapter {
       this.onAbort?.();
     };
     signal?.addEventListener("abort", onSignalAbort, { once: true });
+    const callIndex = this.calls++;
     try {
       const text = this.responder(request);
+      const native = this.nativeToolCallsFor?.(request, callIndex);
       for (const chunk of this.chunksFor(text)) {
         await sleep(this.chunkDelayMs, signal);
         yield { delta: chunk };
       }
-      return { text };
+      return native && native.length > 0 ? { text, nativeToolCalls: native } : { text };
     } finally {
       signal?.removeEventListener("abort", onSignalAbort);
     }
