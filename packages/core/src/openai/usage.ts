@@ -12,6 +12,18 @@ export interface OpenAIChatUsage {
   };
 }
 
+export interface OpenAIResponsesUsage {
+  input_tokens: number;
+  input_tokens_details: {
+    cached_tokens: number;
+  };
+  output_tokens: number;
+  output_tokens_details: {
+    reasoning_tokens: number;
+  };
+  total_tokens: number;
+}
+
 export function toOpenAIChatUsage(usage?: TokenUsageSummary): OpenAIChatUsage {
   if (!usage) {
     return {
@@ -36,5 +48,20 @@ export function toOpenAIChatUsage(usage?: TokenUsageSummary): OpenAIChatUsage {
     completion_tokens_details: {
       reasoning_tokens: Math.max(0, usage.reasoningTokens ?? 0),
     },
+  };
+}
+
+export function toOpenAIResponsesUsage(usage?: TokenUsageSummary): OpenAIResponsesUsage {
+  const chat = toOpenAIChatUsage(usage);
+  return {
+    input_tokens: chat.prompt_tokens,
+    input_tokens_details: {
+      cached_tokens: chat.prompt_tokens_details?.cached_tokens ?? 0,
+    },
+    output_tokens: chat.completion_tokens,
+    output_tokens_details: {
+      reasoning_tokens: chat.completion_tokens_details?.reasoning_tokens ?? 0,
+    },
+    total_tokens: chat.total_tokens,
   };
 }

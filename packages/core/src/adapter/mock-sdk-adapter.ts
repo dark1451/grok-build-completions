@@ -2,8 +2,10 @@ import type {
   CompletionRequest,
   CompletionResult,
   CompletionStreamDelta,
+  CreateSessionOptions,
   ModelInfo,
   SdkAdapter,
+  SdkSession,
   TokenUsageSummary,
 } from "./types.js";
 
@@ -24,6 +26,12 @@ export interface MockSdkAdapterOptions {
   usageFor?: (req: CompletionRequest, callIndex: number) => TokenUsageSummary | undefined;
   /** Finish reason to report, per call (attempt) index. */
   finishReasonFor?: (req: CompletionRequest, callIndex: number) => CompletionResult["finishReason"];
+}
+
+export interface MockSessionRecord {
+  id: string;
+  turns: CompletionRequest[];
+  disposed: boolean;
 }
 
 const defaultChunks = (text: string): string[] => {
@@ -64,6 +72,7 @@ export class MockSdkAdapter implements SdkAdapter {
   private readonly usageFor?: MockSdkAdapterOptions["usageFor"];
   private readonly finishReasonFor?: MockSdkAdapterOptions["finishReasonFor"];
   calls = 0;
+  readonly sessions: MockSessionRecord[] = [];
 
   constructor(
     modelsOrOptions: ModelInfo[] | MockSdkAdapterOptions = {},
@@ -93,6 +102,42 @@ export class MockSdkAdapter implements SdkAdapter {
 
   async listModels(): Promise<ModelInfo[]> {
     return this.models;
+  }
+
+  async createSession(_options: CreateSessionOptions): Promise<SdkSession> {
+    const record: MockSessionRecord = {
+      id: `mock-sess-${this.sessions.length + 1}`,
+      turns: [],
+      disposed: false,
+    };
+    this.sessions.push(record);
+    const self = this;
+    const session: SdkSession = {
+      get id() {
+        return record.id;
+      },
+      async complete(request: CompletionRequest): Promise<CompletionResult> {
+        const iter = this.streamCompletion(request);
+        let next = await iter.next();
+        while (!next.done) {
+          next = await iter.next();
+        }
+        return next.value;
+      },
+      async *streamCompletion(
+        request: CompletionRequest,
+      ): AsyncGenerator<CompletionStreamDelta, CompletionResult> {
+        if (record.disposed) {
+          throw new Error("Mock session disposed");
+        }
+        record.turns.push(request);
+        return yield* self.streamCompletion(request);
+      },
+      async dispose(): Promise<void> {
+        record.disposed = true;
+      },
+    };
+    return session;
   }
 
   async complete(request: CompletionRequest): Promise<CompletionResult> {
