@@ -83,7 +83,7 @@ type Choice = {
 
 describe("native tool calls from the SDK", () => {
   it("returns tool_calls with finish_reason tool_calls (non-streaming)", async () => {
-    const port = 49_300 + Math.floor(Math.random() * 100);
+    const port = 46_100 + Math.floor(Math.random() * 100);
     const { profile, store, token } = tempProfile(port);
     let seenTools: unknown;
     const adapter = new MockSdkAdapter({
@@ -114,7 +114,7 @@ describe("native tool calls from the SDK", () => {
   });
 
   it("streams tool_calls with finish_reason tool_calls and drops the refusal text", async () => {
-    const port = 49_450 + Math.floor(Math.random() * 100);
+    const port = 46_250 + Math.floor(Math.random() * 100);
     const { profile, store, token } = tempProfile(port);
     const adapter = new MockSdkAdapter({
       responder: () => '{"text":"the tool is unavailable"}',
@@ -142,7 +142,7 @@ describe("native tool calls from the SDK", () => {
   });
 
   it("still returns tool_calls when a plain preamble was streamed before the native call", async () => {
-    const port = 49_600 + Math.floor(Math.random() * 100);
+    const port = 46_400 + Math.floor(Math.random() * 100);
     const { profile, store, token } = tempProfile(port);
     const adapter = new MockSdkAdapter({
       responder: () => "Checking the screen first.",
@@ -164,7 +164,7 @@ describe("native tool calls from the SDK", () => {
   });
 
   it("repairs invalid native arguments through the existing retry path", async () => {
-    const port = 49_750 + Math.floor(Math.random() * 100);
+    const port = 46_550 + Math.floor(Math.random() * 100);
     const { profile, store, token } = tempProfile(port);
     const adapter = new MockSdkAdapter({
       responder: (_req) => JSON.stringify({ tool: "screen", arguments: { steps: [{ w: 5 }] } }),
@@ -189,7 +189,7 @@ describe("native tool calls from the SDK", () => {
   });
 
   it("ignores native calls to tools the client did not declare", async () => {
-    const port = 49_900 + Math.floor(Math.random() * 50);
+    const port = 46_700 + Math.floor(Math.random() * 100);
     const { profile, store, token } = tempProfile(port);
     const adapter = new MockSdkAdapter({
       responder: () => JSON.stringify({ text: "hello" }),
