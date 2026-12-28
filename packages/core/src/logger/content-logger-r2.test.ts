@@ -205,4 +205,58 @@ describe("bugbot round 2 redaction", () => {
     const out = redactString("prompt " + text);
     expect(out).not.toContain("tailSECRET");
   });
+  it("does not end an escaped secret at the next escaped value that starts with a comma, brace, or bracket", () => {
+    const bs = String.fromCharCode(92);
+    const q1 = bs + '"';
+    for (const start of [",", "}", "]"]) {
+      const text =
+        "{" +
+        q1 +
+        "password" +
+        q1 +
+        ":" +
+        q1 +
+        "first" +
+        q1 +
+        "." +
+        "," +
+        q1 +
+        "token" +
+        q1 +
+        ":" +
+        q1 +
+        start +
+        "tailSECRET" +
+        q1 +
+        "}";
+      const out = redactString("prompt " + text);
+      expect(out).not.toContain("tailSECRET");
+    }
+  });
+
+  it("still keeps the field after an escaped secret that ends normally", () => {
+    const bs = String.fromCharCode(92);
+    const q1 = bs + '"';
+    const text =
+      "{" +
+      q1 +
+      "password" +
+      q1 +
+      ":" +
+      q1 +
+      "firstSECRET" +
+      q1 +
+      "," +
+      q1 +
+      "model" +
+      q1 +
+      ":" +
+      q1 +
+      "composer" +
+      q1 +
+      "}";
+    const out = redactString("prompt " + text);
+    expect(out).not.toContain("firstSECRET");
+    expect(out).toContain("composer");
+  });
 });

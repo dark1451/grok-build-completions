@@ -161,6 +161,22 @@ function followedByValueEnd(s: string, quoteIndex: number, delimiterBackslashes 
   );
 }
 
+/**
+ * A quote that opens a JSON string is preceded by ":", "{", "[" or "," (after the
+ * backslashes of its own delimiter). Such a quote starts the next key or value, so it
+ * must not be taken as the end of the secret being scanned.
+ */
+function opensString(s: string, quoteIndex: number): boolean {
+  let i = quoteIndex - 1;
+  while (i >= 0 && s[i] === BS) {
+    i--;
+  }
+  while (i >= 0 && (s[i] === " " || s[i] === "\t")) {
+    i--;
+  }
+  const ch = s[i];
+  return ch === ":" || ch === "{" || ch === "[" || ch === ",";
+}
 function skipBackslashes(s: string, i: number): number {
   while (s[i] === BS) {
     i++;
@@ -271,7 +287,7 @@ function redactEmbeddedSecrets(value: string): string {
         const next = skipBackslashes(value, e);
         if (value[next] === '"') {
           if (closesString(next - e, valueQuote - c)) {
-            if (followedByValueEnd(value, next, valueQuote - c)) {
+            if (!opensString(value, next) && followedByValueEnd(value, next, valueQuote - c)) {
               close = e;
               break;
             }
@@ -283,7 +299,7 @@ function redactEmbeddedSecrets(value: string): string {
         continue;
       }
       if (value[e] === '"' && valueQuote === c && closesString(0, 0)) {
-        if (followedByValueEnd(value, e)) {
+        if (!opensString(value, e) && followedByValueEnd(value, e)) {
           close = e;
           break;
         }
