@@ -587,7 +587,10 @@ export class ChatHandler {
           writer.finish("stop");
           return;
         }
-        if (plainForwarded > 0 && !(nativeToolCalls && nativeToolCalls.length > 0)) {
+        // Text already streamed, either plain text or the decoded {"text":"..."} envelope,
+        // must not be followed by a tool call recovered from the same response.
+        const textAlreadyStreamed = plainForwarded > 0 || envelopeStreamed.length > 0;
+        if (textAlreadyStreamed && !(nativeToolCalls && nativeToolCalls.length > 0)) {
           const mixed = "Model output mixed plain text with a tool call";
           trace?.finish({ kind: "error", error: mixed });
           writer.writeError(HTTP.apiError(mixed).body);
