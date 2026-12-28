@@ -154,6 +154,11 @@ function followedByValueEnd(s: string, quoteIndex: number): boolean {
     ch === "," ||
     ch === "}" ||
     ch === "]" ||
+    ch === "." ||
+    ch === ")" ||
+    ch === "!" ||
+    ch === "?" ||
+    ch === ";" ||
     ch === "\n" ||
     ch === "\r" ||
     ch === BS
@@ -265,13 +270,11 @@ function redactEmbeddedSecrets(value: string): string {
     }
     let e = valueQuote + 1;
     let close = -1;
-    const candidates: number[] = [];
     while (e < value.length) {
       if (value[e] === BS) {
         const next = skipBackslashes(value, e);
         if (value[next] === '"') {
           if (closesString(next - e, valueQuote - c)) {
-            candidates.push(e);
             if (followedByValueEnd(value, next)) {
               close = e;
               break;
@@ -284,7 +287,6 @@ function redactEmbeddedSecrets(value: string): string {
         continue;
       }
       if (value[e] === '"' && valueQuote === c && closesString(0, 0)) {
-        candidates.push(e);
         if (followedByValueEnd(value, e)) {
           close = e;
           break;
@@ -292,15 +294,20 @@ function redactEmbeddedSecrets(value: string): string {
       }
       e++;
     }
-    if (close === -1 && candidates.length > 0) {
-      // No candidate is followed by a JSON terminator (e.g. prose). Use the last
-      // structural close so later text is kept.
-      close = candidates[candidates.length - 1] as number;
-    }
     if (close === -1) {
+      // No closing quote is followed by a JSON terminator. The real end may be
+      // unrecognizable, so redact through the end of this line (or text) instead of
+      // stopping at a candidate that could sit inside the secret.
+      let lineEnd = value.length;
+      for (let n = valueQuote + 1; n < value.length; n++) {
+        if (value[n] === "\n" || value[n] === "\r") {
+          lineEnd = n;
+          break;
+        }
+      }
       out += value.slice(i, valueQuote + 1) + "[REDACTED]";
-      i = value.length;
-      break;
+      i = lineEnd;
+      continue;
     }
     out += value.slice(i, valueQuote + 1) + "[REDACTED]";
     i = close;
