@@ -928,9 +928,7 @@ export class ChatHandler {
         trace?.parsed(parsed);
 
         if ("error" in parsed) {
-          const canRepairNative =
-            Boolean(nativeToolCalls && nativeToolCalls.length > 0) && envelopeStreamed.length === 0;
-          if ((plainForwarded > 0 || envelopeStreamed.length > 0) && !canRepairNative) {
+          if (plainForwarded > 0 || envelopeStreamed.length > 0) {
             const tail = stopFilter.flush();
             if (tail) {
               writer.writeContentDelta(tail);
