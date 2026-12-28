@@ -264,9 +264,6 @@ export function validateAgainstSchema(
     }
     const patterns = isRecord(schema.patternProperties) ? schema.patternProperties : {};
     for (const [key, val] of Object.entries(value)) {
-      if (Object.hasOwn(props, key)) {
-        continue;
-      }
       for (const [pattern, sub] of Object.entries(patterns)) {
         let re: RegExp | undefined;
         try {

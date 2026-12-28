@@ -158,7 +158,11 @@ function validateNativeArguments(
   return parseModelOutput(JSON.stringify({ tool: name, arguments: args }), tools);
 }
 
-function parseAttemptOutput(result: CompletionResult, tools: ToolDefinition[]): ParsedAttempt {
+function parseAttemptOutput(
+  result: CompletionResult,
+  tools: ToolDefinition[],
+  options: { allowTextToolFallback?: boolean } = {},
+): ParsedAttempt {
   const fromText = parseModelOutput(result.text, tools);
   if (tools.length > 0 && result.nativeToolCalls && result.nativeToolCalls.length > 0) {
     const native = parseNativeToolCalls(result.nativeToolCalls, tools);
@@ -169,7 +173,12 @@ function parseAttemptOutput(result: CompletionResult, tools: ToolDefinition[]): 
     // call or text answer the model also wrote.
     // Only a valid text-format tool call replaces it; a text answer may be the
     // refusal that follows the failed native call, so the native error goes to repair.
-    if (native && !("error" in fromText) && fromText.kind === "tool") {
+    if (
+      options.allowTextToolFallback !== false &&
+      native &&
+      !("error" in fromText) &&
+      fromText.kind === "tool"
+    ) {
       return fromText;
     }
     if (native) {
@@ -512,7 +521,10 @@ export class ChatHandler {
         }
         trace?.rawOutput(rawText);
 
-        const parsed = parseAttemptOutput({ text: rawText, nativeToolCalls }, tools);
+        const parsed = parseAttemptOutput({ text: rawText, nativeToolCalls }, tools, {
+          // Plain text forwarded earlier may already contain this JSON tool call.
+          allowTextToolFallback: plainForwarded === 0,
+        });
         trace?.parsed(parsed);
         if (tools.length === 0 && "error" in parsed && rawText.trim()) {
           if (!streamedDeltas) {
@@ -534,7 +546,11 @@ export class ChatHandler {
           // Plain preamble text forwarded before a native call is not an answer,
           // so a failed native call can still be repaired like the non-streaming path.
           const onlyPreambleStreamed =
-            streamedDeltas && envelopeStreamed === "" && (nativeToolCalls?.length ?? 0) > 0;
+            streamedDeltas &&
+            envelopeStreamed === "" &&
+            // Forwarded plain text containing "{" may be a JSON envelope sent as content.
+            !rawText.includes("{") &&
+            (nativeToolCalls?.length ?? 0) > 0;
           if (streamedDeltas && !onlyPreambleStreamed) {
             trace?.finish({ kind: "error", error: lastError });
             writer.writeError(HTTP.apiError(lastError).body);
