@@ -182,28 +182,8 @@ describe("prompt hardening", () => {
     expect(text).toContain('{"tool":"<name>","arguments":{...}}');
   });
 
-  it("tells the model not to use SDK built-in tools to inspect attachments", () => {
-    const { text } = messagesToPrompt([{ role: "user", content: "hi" }], JSON.stringify(tools));
-    expect(text).toContain("saved to disk and can be read with tools, ignore that note");
-    expect(text).toContain("Built-in tools of your own runtime are not available here");
-  });
-
-  it("names no built-in tool, so a client tool with the same name is not discouraged", () => {
-    const declared = [
-      { type: "function", function: { name: "desktop", parameters: { type: "object" } } },
-    ];
-    const { text } = messagesToPrompt([{ role: "user", content: "hi" }], JSON.stringify(declared));
-    const note = text.slice(text.indexOf("Runtime note:"));
-    expect(note.length).toBeGreaterThan(0);
-    for (const name of ["Read", "Grep", "Glob", "LS", "Shell", "Desktop", "Edit", "Write"]) {
-      expect(note).not.toMatch(new RegExp(`\\b${name}\\b`));
-    }
-    expect(text).toContain('"name":"desktop"');
-  });
-
   it("adds no tool instructions when the request has no tools", () => {
     const { text } = messagesToPrompt([{ role: "user", content: "hi" }], null);
     expect(text).not.toContain("not callable");
-    expect(text).not.toContain("built-in tools");
   });
 });

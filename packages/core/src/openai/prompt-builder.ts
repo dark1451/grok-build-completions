@@ -1,5 +1,5 @@
 import { type ParsedImage, parseDataImageUrl } from "./images.js";
-import { BUILTIN_TOOL_INSTRUCTIONS, OUTPUT_FORMAT_INSTRUCTIONS } from "./tool-emulator.js";
+import { OUTPUT_FORMAT_INSTRUCTIONS } from "./tool-emulator.js";
 
 export type ChatMessage = {
   role: string;
@@ -39,8 +39,6 @@ export function messagesToPrompt(messages: ChatMessage[], toolsJson: string | nu
     lines.push(toolsJson);
     lines.push("");
     lines.push(OUTPUT_FORMAT_INSTRUCTIONS);
-    lines.push("");
-    lines.push(BUILTIN_TOOL_INSTRUCTIONS);
   }
 
   return { text: lines.join("\n").trim(), images };

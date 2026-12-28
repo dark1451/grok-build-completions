@@ -123,27 +123,6 @@ MVP는 `default` 프로필만 사용합니다. 호스트·포트 등은 `gbc sta
 - `modelMap` 별칭은 클라이언트가 요청한 이름으로 검사합니다. 별칭이 허용되면 그 별칭이 가리키는 실제 모델이 목록에 없어도 실행됩니다. 반대로 실제 모델이 허용되어 있어도 별칭 이름이 허용되지 않으면 그 별칭 요청은 거절됩니다.
 - `gbc start --allowed-models composer-*,grok-4.7`로 설정 파일의 목록을 이번 실행에서만 바꿀 수 있습니다. `--allowed-models ""`처럼 빈 값을 주면 제한을 없앱니다. ","나 공백만 있는 값처럼 모델이 하나도 없는 값은 오류로 처리하고 시작하지 않습니다.
 
-## 호스트 설정 불러오기 (선택)
-
-기본값은 **불러오지 않음**입니다. gbc는 SDK 에이전트를 만들 때 `settingSources: []`를 넘겨, 이 컴퓨터의 프로젝트·사용자·팀·MDM·플러그인 설정 계층(규칙, 스킬, 플러그인 MCP 등)을 읽지 않게 합니다.
-
-다시 불러오게 하려면 설정 파일 프로필에 `includeHostSettings: true`를 넣습니다. 그러면 SDK에 `settingSources: ["all"]`을 넘깁니다.
-
-```json
-{
-  "defaultProfile": "default",
-  "profiles": {
-    "default": {
-      "includeHostSettings": true
-    }
-  }
-}
-```
-
-- `includeHostSettings`는 `true` 또는 `false`만 쓸 수 있습니다. 다른 값이면 설정을 읽다가 오류가 납니다.
-- SDK 1.7.0에서는 이 값을 주지 않아도 파일 시스템 설정 계층을 읽지 않습니다. 그래서 기본 동작은 이전과 같습니다. 다만 `settingSources: ["all"]`로 불러오면 플러그인 MCP 안내 등이 컨텍스트에 더해지는 것을 확인했습니다.
-- 계정에 저장된 사용자 규칙(user rules)은 `settingSources`와 상관없이 컨텍스트에 들어갑니다. SDK 1.7.0에는 이것을 끄는 설정이 없습니다.
-
 ## 명령어 요약
 
 | 명령                                        | 설명                    |

@@ -120,15 +120,6 @@ describe("CursorSdkAdapter native tool capture", () => {
     expect(sdk.created[0]).toMatchObject({ tools: [] });
   });
 
-  it("does not load host settings by default and loads all layers when opted in", async () => {
-    await new CursorSdkAdapter().complete(request);
-    expect(sdk.created[0]).toMatchObject({ local: { settingSources: [] } });
-    await new CursorSdkAdapter().complete({ ...request, includeHostSettings: false });
-    expect(sdk.created[1]).toMatchObject({ local: { settingSources: [] } });
-    await new CursorSdkAdapter().complete({ ...request, includeHostSettings: true });
-    expect(sdk.created[2]).toMatchObject({ local: { settingSources: ["all"] } });
-  });
-
   it("ignores native calls to undeclared built-in tools", async () => {
     sdk.messages = [
       assistant([{ type: "tool_use", id: "1", name: "Read", input: { path: "/tmp/x" } }]),

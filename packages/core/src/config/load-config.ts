@@ -30,7 +30,6 @@ const profileSchema = z
     tokenDefaultExpiry: z.enum(["3m", "6m", "12m", "never"]).optional(),
     stateDir: z.string().optional(),
     allowedModels: z.array(z.string().min(1)).optional(),
-    includeHostSettings: z.boolean().optional(),
   })
   .strict();
 

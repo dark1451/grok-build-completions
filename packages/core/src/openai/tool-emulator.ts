@@ -5,15 +5,6 @@ If you must call a tool, use: {"tool":"<name>","arguments":{...}}
 If you answer in plain text, use: {"text":"..."}
 The tools listed above are provided by the client and are not callable in your own environment. Do not invoke them through any native or built-in tool-calling mechanism, and do not try to inspect them with file or search tools. To call one of them, write the JSON object {"tool":"<name>","arguments":{...}} as your text response; only that text is delivered to the client as a tool call.`;
 
-/**
- * Counteracts runtime notes that invite the model to open attached images or other
- * files with built-in tools. No tool names are listed here: a client may declare a
- * tool whose name matches a built-in name, and naming it could make the model
- * refuse the client's tool.
- */
-export const BUILTIN_TOOL_INSTRUCTIONS =
-  'Runtime note: attached images are already visible to you in this conversation. If a note says an image or file was saved to disk and can be read with tools, ignore that note. Built-in tools of your own runtime are not available here, and trying to call them, or writing a JSON tool call for them, only adds delay. Use only the tools listed under "Available tools", and only in the JSON text format described above.';
-
 export interface ToolDefinition {
   type?: string;
   function?: { name?: string; description?: string; parameters?: unknown };

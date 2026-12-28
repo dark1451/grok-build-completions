@@ -79,7 +79,6 @@ export function resolveProfile(
     poolSize: p.poolSize ?? DEFAULT_PROFILE_VALUES.poolSize,
     tokenDefaultExpiry: p.tokenDefaultExpiry ?? DEFAULT_PROFILE_VALUES.tokenDefaultExpiry,
     stateDir,
-    includeHostSettings: p.includeHostSettings ?? false,
     configPath,
     dataDir,
   };

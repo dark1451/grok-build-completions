@@ -83,9 +83,6 @@ export class CursorSdkAdapter implements SdkAdapter {
       local: {
         cwd: request.cwd,
         fs,
-        // Empty list: do not load project, user, team, MDM or plugin settings.
-        // ["all"] restores the SDK behavior of loading every settings layer.
-        settingSources: request.includeHostSettings ? ["all"] : [],
       },
     });
 
