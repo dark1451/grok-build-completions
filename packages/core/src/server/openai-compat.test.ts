@@ -60,12 +60,12 @@ function parseSsePayloads(raw: string): unknown[] {
 
 describe("OpenAI API compatibility (models + chat/completions)", () => {
   it("supports GET /v1/models/{id}, returns 404 for unknown/disallowed models and unknown endpoints, and 405 for wrong method", async () => {
-    const port = 49_000 + Math.floor(Math.random() * 100);
+    const port = 0;
     const { profile, store, token } = tempProfile(port, ["grok-*"]);
     const adapter = new MockSdkAdapter([{ id: "grok-4.7" }, { id: "other-1" }]);
     const handle = await createHttpServer({ profile, adapter, tokenStore: store });
     try {
-      const ok = await fetch(`http://127.0.0.1:${port}/v1/models/grok-4.7`, {
+      const ok = await fetch(`http://127.0.0.1:${handle.port}/v1/models/grok-4.7`, {
         headers: { Authorization: `Bearer ${token}` },
       });
       expect(ok.status).toBe(200);
@@ -76,7 +76,7 @@ describe("OpenAI API compatibility (models + chat/completions)", () => {
         owned_by: "gbc",
       });
 
-      const disallowed = await fetch(`http://127.0.0.1:${port}/v1/models/other-1`, {
+      const disallowed = await fetch(`http://127.0.0.1:${handle.port}/v1/models/other-1`, {
         headers: { Authorization: `Bearer ${token}` },
       });
       expect(disallowed.status).toBe(404);
@@ -84,7 +84,7 @@ describe("OpenAI API compatibility (models + chat/completions)", () => {
       expect(disJson.error.code).toBe("model_not_found");
       expect(disJson.error.param).toBe("model");
 
-      const unknownEndpoint = await fetch(`http://127.0.0.1:${port}/v1/images/generations`, {
+      const unknownEndpoint = await fetch(`http://127.0.0.1:${handle.port}/v1/images/generations`, {
         method: "POST",
         headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
         body: JSON.stringify({ prompt: "cat" }),
@@ -96,7 +96,7 @@ describe("OpenAI API compatibility (models + chat/completions)", () => {
       expect(unkJson.error.type).toBe("invalid_request_error");
       expect(unkJson.error.code).toBe("unknown_url");
 
-      const wrongMethod = await fetch(`http://127.0.0.1:${port}/v1/models`, {
+      const wrongMethod = await fetch(`http://127.0.0.1:${handle.port}/v1/models`, {
         method: "POST",
         headers: { Authorization: `Bearer ${token}` },
       });
@@ -107,7 +107,7 @@ describe("OpenAI API compatibility (models + chat/completions)", () => {
   });
 
   it("enforces tool_choice: none, required, and named function", async () => {
-    const port = 49_100 + Math.floor(Math.random() * 100);
+    const port = 0;
     const { profile, store, token } = tempProfile(port);
     let callNum = 0;
     const seenTools: number[] = [];
@@ -138,7 +138,7 @@ describe("OpenAI API compatibility (models + chat/completions)", () => {
     ];
     const handle = await createHttpServer({ profile, adapter, tokenStore: store });
     try {
-      const rNone = await fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
+      const rNone = await fetch(`http://127.0.0.1:${handle.port}/v1/chat/completions`, {
         method: "POST",
         headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -153,7 +153,7 @@ describe("OpenAI API compatibility (models + chat/completions)", () => {
       expect(jNone.choices[0]?.message.content).toBe("plain answer");
       expect(seenTools[0]).toBe(0);
 
-      const rReq = await fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
+      const rReq = await fetch(`http://127.0.0.1:${handle.port}/v1/chat/completions`, {
         method: "POST",
         headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -173,7 +173,7 @@ describe("OpenAI API compatibility (models + chat/completions)", () => {
       expect(jReq.choices[0]?.finish_reason).toBe("tool_calls");
       expect(jReq.choices[0]?.message.tool_calls?.[0]?.function.name).toBe("alpha");
 
-      const rNamed = await fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
+      const rNamed = await fetch(`http://127.0.0.1:${handle.port}/v1/chat/completions`, {
         method: "POST",
         headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -189,7 +189,7 @@ describe("OpenAI API compatibility (models + chat/completions)", () => {
       };
       expect(jNamed.choices[0]?.message.tool_calls?.[0]?.function.name).toBe("beta");
 
-      const rBad = await fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
+      const rBad = await fetch(`http://127.0.0.1:${handle.port}/v1/chat/completions`, {
         method: "POST",
         headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -208,7 +208,7 @@ describe("OpenAI API compatibility (models + chat/completions)", () => {
   });
 
   it("supports parallel_tool_calls (true vs false) in non-streaming and streaming", async () => {
-    const port = 49_200 + Math.floor(Math.random() * 100);
+    const port = 0;
     const { profile, store, token } = tempProfile(port);
     const multiReply = JSON.stringify({
       tool_calls: [
@@ -223,7 +223,7 @@ describe("OpenAI API compatibility (models + chat/completions)", () => {
     ];
     const handle = await createHttpServer({ profile, adapter, tokenStore: store });
     try {
-      const rMulti = await fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
+      const rMulti = await fetch(`http://127.0.0.1:${handle.port}/v1/chat/completions`, {
         method: "POST",
         headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -240,7 +240,7 @@ describe("OpenAI API compatibility (models + chat/completions)", () => {
         "beta",
       ]);
 
-      const rSingle = await fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
+      const rSingle = await fetch(`http://127.0.0.1:${handle.port}/v1/chat/completions`, {
         method: "POST",
         headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -257,7 +257,7 @@ describe("OpenAI API compatibility (models + chat/completions)", () => {
         "alpha",
       ]);
 
-      const rStream = await fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
+      const rStream = await fetch(`http://127.0.0.1:${handle.port}/v1/chat/completions`, {
         method: "POST",
         headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -288,7 +288,7 @@ describe("OpenAI API compatibility (models + chat/completions)", () => {
   });
 
   it("enforces stop sequences in non-streaming and across streaming chunk boundaries", async () => {
-    const port = 49_300 + Math.floor(Math.random() * 100);
+    const port = 0;
     const { profile, store, token } = tempProfile(port);
     const adapter = new MockSdkAdapter({
       responder: () => "hello<<STOP>>world",
@@ -296,7 +296,7 @@ describe("OpenAI API compatibility (models + chat/completions)", () => {
     });
     const handle = await createHttpServer({ profile, adapter, tokenStore: store });
     try {
-      const r1 = await fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
+      const r1 = await fetch(`http://127.0.0.1:${handle.port}/v1/chat/completions`, {
         method: "POST",
         headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -308,7 +308,7 @@ describe("OpenAI API compatibility (models + chat/completions)", () => {
       const j1 = (await r1.json()) as { choices: Array<{ message: { content: string } }> };
       expect(j1.choices[0]?.message.content).toBe("hello");
 
-      const r2 = await fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
+      const r2 = await fetch(`http://127.0.0.1:${handle.port}/v1/chat/completions`, {
         method: "POST",
         headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -329,7 +329,7 @@ describe("OpenAI API compatibility (models + chat/completions)", () => {
       expect(text).toBe("hello");
 
       // Short text shorter than stop sequence must not duplicate on flush
-      const rShort = await fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
+      const rShort = await fetch(`http://127.0.0.1:${handle.port}/v1/chat/completions`, {
         method: "POST",
         headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -354,7 +354,7 @@ describe("OpenAI API compatibility (models + chat/completions)", () => {
   });
 
   it("enforces response_format json_object and json_schema with repair", async () => {
-    const port = 49_400 + Math.floor(Math.random() * 100);
+    const port = 0;
     const { profile, store, token } = tempProfile(port);
     let n = 0;
     const adapter = new MockSdkAdapter({
@@ -368,7 +368,7 @@ describe("OpenAI API compatibility (models + chat/completions)", () => {
     });
     const handle = await createHttpServer({ profile, adapter, tokenStore: store });
     try {
-      const rObj = await fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
+      const rObj = await fetch(`http://127.0.0.1:${handle.port}/v1/chat/completions`, {
         method: "POST",
         headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -381,7 +381,7 @@ describe("OpenAI API compatibility (models + chat/completions)", () => {
       const jObj = (await rObj.json()) as { choices: Array<{ message: { content: string } }> };
       expect(JSON.parse(jObj.choices[0]?.message.content ?? "")).toEqual({ ok: true });
 
-      const rSchema = await fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
+      const rSchema = await fetch(`http://127.0.0.1:${handle.port}/v1/chat/completions`, {
         method: "POST",
         headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -419,7 +419,7 @@ describe("OpenAI API compatibility (models + chat/completions)", () => {
   });
 
   it("reports usage, stream_options.include_usage, max_completion_tokens, and finish_reason length", async () => {
-    const port = 49_500 + Math.floor(Math.random() * 100);
+    const port = 0;
     const { profile, store, token } = tempProfile(port);
     const seenMax: Array<number | undefined> = [];
     const adapter = new MockSdkAdapter({
@@ -439,7 +439,7 @@ describe("OpenAI API compatibility (models + chat/completions)", () => {
     });
     const handle = await createHttpServer({ profile, adapter, tokenStore: store });
     try {
-      const r1 = await fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
+      const r1 = await fetch(`http://127.0.0.1:${handle.port}/v1/chat/completions`, {
         method: "POST",
         headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -471,7 +471,7 @@ describe("OpenAI API compatibility (models + chat/completions)", () => {
         completion_tokens_details: { reasoning_tokens: 1 },
       });
 
-      const r2 = await fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
+      const r2 = await fetch(`http://127.0.0.1:${handle.port}/v1/chat/completions`, {
         method: "POST",
         headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -491,7 +491,7 @@ describe("OpenAI API compatibility (models + chat/completions)", () => {
   });
 
   it("rejects unsupported parameters with 400 + param and accepts ignored sampling params", async () => {
-    const port = 49_600 + Math.floor(Math.random() * 100);
+    const port = 0;
     const { profile, store, token } = tempProfile(port);
     const adapter = new MockSdkAdapter([{ id: "grok-4.7" }], () => "ok");
     const handle = await createHttpServer({ profile, adapter, tokenStore: store });
@@ -508,7 +508,7 @@ describe("OpenAI API compatibility (models + chat/completions)", () => {
         [{ max_tokens: 0 }, "max_tokens"],
       ];
       for (const [extra, expectedParam] of badCases) {
-        const r = await fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
+        const r = await fetch(`http://127.0.0.1:${handle.port}/v1/chat/completions`, {
           method: "POST",
           headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
           body: JSON.stringify({
@@ -523,7 +523,7 @@ describe("OpenAI API compatibility (models + chat/completions)", () => {
         expect(j.error.param).toBe(expectedParam);
       }
 
-      const okIgnored = await fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
+      const okIgnored = await fetch(`http://127.0.0.1:${handle.port}/v1/chat/completions`, {
         method: "POST",
         headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
         body: JSON.stringify({
