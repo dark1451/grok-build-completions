@@ -809,6 +809,7 @@ export class ChatHandler {
         let rawText = "";
         let envelopeStreamed = "";
         let plainForwarded = 0;
+        let plainPushed = false;
         let nativeToolCalls: CompletionResult["nativeToolCalls"];
         let sdkFinishReason: CompletionResult["finishReason"];
         const stopFilter = new StopSequenceStreamFilter(norm.stops);
@@ -832,6 +833,7 @@ export class ChatHandler {
           rawText += delta;
           if (!mustBufferForValidation && !stopFilter.isStopped) {
             if (norm.effectiveTools.length === 0) {
+              plainPushed = true;
               const filtered = stopFilter.push(delta);
               if (filtered.emit) {
                 writer.writeContentDelta(filtered.emit);
@@ -890,13 +892,14 @@ export class ChatHandler {
             writer.finish(finishReason, toOpenAIChatUsage(lastUsage));
             return;
           }
-          // Flush any trailing chars held by stopFilter or remaining text from run.wait()
+          // Flush any trailing chars held by stopFilter, or emit full text if nothing was pushed during stream
           const remaining = stopFilter.isStopped
             ? ""
-            : stopFilter.flush() +
-              (plainForwarded === 0 && rawText.length > 0
+            : plainPushed
+              ? stopFilter.flush()
+              : rawText.length > 0
                 ? applyStopSequences(rawText, norm.stops).text
-                : "");
+                : "";
           if (remaining) {
             writer.writeContentDelta(remaining);
           }
@@ -925,7 +928,9 @@ export class ChatHandler {
         trace?.parsed(parsed);
 
         if ("error" in parsed) {
-          if (plainForwarded > 0 || envelopeStreamed.length > 0) {
+          const canRepairNative =
+            Boolean(nativeToolCalls && nativeToolCalls.length > 0) && envelopeStreamed.length === 0;
+          if ((plainForwarded > 0 || envelopeStreamed.length > 0) && !canRepairNative) {
             const tail = stopFilter.flush();
             if (tail) {
               writer.writeContentDelta(tail);
@@ -961,11 +966,13 @@ export class ChatHandler {
             return;
           }
           if (!stopFilter.isStopped) {
-            const rest = textOut.slice(envelopeStreamed.length);
-            if (rest) {
-              const filtered = stopFilter.push(rest);
-              if (filtered.emit) {
-                writer.writeContentDelta(filtered.emit);
+            if (plainForwarded === 0) {
+              const rest = textOut.slice(envelopeStreamed.length);
+              if (rest) {
+                const filtered = stopFilter.push(rest);
+                if (filtered.emit) {
+                  writer.writeContentDelta(filtered.emit);
+                }
               }
             }
             const tail = stopFilter.flush();
@@ -1021,7 +1028,11 @@ export class ChatHandler {
       });
       if (writer) {
         if (options.signal.aborted) {
-          res.end();
+          if (!res.destroyed && !res.writableEnded) {
+            writer.writeError(HTTP.timeout("Request timed out").body);
+          } else {
+            res.end();
+          }
         } else {
           writer.writeError(HTTP.apiError(err instanceof Error ? err.message : "SDK error").body);
         }

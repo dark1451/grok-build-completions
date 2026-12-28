@@ -327,6 +327,27 @@ describe("OpenAI API compatibility (models + chat/completions)", () => {
         )
         .join("");
       expect(text).toBe("hello");
+
+      // Short text shorter than stop sequence must not duplicate on flush
+      const rShort = await fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          model: "grok-4.7",
+          stream: true,
+          messages: [{ role: "user", content: "say" }],
+          stop: ["<<<VERY_LONG_STOP_SEQUENCE>>>"],
+        }),
+      });
+      const shortEvents = parseSsePayloads(await rShort.text());
+      const shortText = shortEvents
+        .map(
+          (e) =>
+            (e as { choices?: Array<{ delta?: { content?: string } }> }).choices?.[0]?.delta
+              ?.content ?? "",
+        )
+        .join("");
+      expect(shortText).toBe("hello<<STOP>>world");
     } finally {
       await handle.close();
     }
