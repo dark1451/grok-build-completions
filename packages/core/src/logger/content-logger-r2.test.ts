@@ -170,13 +170,13 @@ describe("bugbot round 2 redaction", () => {
     expect(out).not.toContain("hunter2");
     expect(out).toContain("Then the user clicked OK (done)");
   });
-  it("redacts to the end of the text when no closing quote is followed by a terminator", () => {
+  it("keeps text after a secret whose closing quote is followed by a space", () => {
     const out = redactString(
       'note "password": "hun ter2 tailSECRET" and more words\nnext line stays',
     );
     expect(out).not.toContain("tailSECRET");
-    expect(out).not.toContain("more words");
-    expect(out).not.toContain("next line stays");
+    expect(out).toContain("more words");
+    expect(out).toContain("next line stays");
   });
   it("does not end an escaped secret at the next escaped value that starts with a backslash", () => {
     const bs = String.fromCharCode(92);
@@ -258,5 +258,87 @@ describe("bugbot round 2 redaction", () => {
     const out = redactString("prompt " + text);
     expect(out).not.toContain("firstSECRET");
     expect(out).toContain("composer");
+  });
+  it("redacts escaped secrets whose value contains a quote followed by a comma", () => {
+    const samples = [
+      { password: 'ab",cdSECRET', model: "KEEP" },
+      { password: 'ab\\",cdSECRET', model: "KEEP" },
+    ];
+    for (const sample of samples) {
+      let text = JSON.stringify(sample);
+      for (let depth = 0; depth < 4; depth++) {
+        const out = redactString("prompt " + text);
+        expect(out).not.toContain("cdSECRET");
+        expect(out).toContain("KEEP");
+        text = JSON.stringify(text);
+      }
+    }
+  });
+
+  it("keeps the next field when a secret value ends with a comma or colon", () => {
+    for (const sample of [
+      { password: "ends,", model: "KEEP" },
+      { password: "ends:", model: "KEEP" },
+    ]) {
+      let text = JSON.stringify(sample);
+      for (let depth = 0; depth < 3; depth++) {
+        const out = redactString("prompt " + text);
+        expect(out).not.toContain("ends");
+        expect(out).toContain("KEEP");
+        text = JSON.stringify(text);
+      }
+    }
+  });
+
+  it("redacts a later secret whose opening quote follows a line break", () => {
+    const bs = String.fromCharCode(92);
+    const q1 = bs + '"';
+    const text =
+      "prompt {" +
+      q1 +
+      "password" +
+      q1 +
+      ":" +
+      q1 +
+      "first" +
+      q1 +
+      ".," +
+      q1 +
+      "token" +
+      q1 +
+      ":\n" +
+      q1 +
+      ",tailSECRET" +
+      q1 +
+      "}";
+    expect(text).toContain(":\n" + q1);
+    expect(redactString(text)).not.toContain("tailSECRET");
+  });
+
+  it("keeps the next field when an escaped secret is followed by an escaped newline", () => {
+    const bs = String.fromCharCode(92);
+    const q1 = bs + '"';
+    const text =
+      "{" +
+      q1 +
+      "password" +
+      q1 +
+      ":" +
+      q1 +
+      "abcSECRET" +
+      q1 +
+      bs +
+      "n" +
+      q1 +
+      "model" +
+      q1 +
+      ":" +
+      q1 +
+      "KEEP" +
+      q1 +
+      "}";
+    const out = redactString(text);
+    expect(out).not.toContain("abcSECRET");
+    expect(out).toContain("KEEP");
   });
 });

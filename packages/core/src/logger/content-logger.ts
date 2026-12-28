@@ -131,52 +131,27 @@ const ESCAPED_BREAK = /^\\+[rn]/;
 const BS = String.fromCharCode(92);
 
 /**
- * A quote closes a string when the backslashes before it, minus those that belong to
- * the (escaped) delimiter itself, are even: a trailing escaped backslash does not escape it.
+ * Quote escaping grows by JSON stringification: a delimiter quote has 2^d - 1
+ * backslashes at depth d, and each extra encoded backslash adds 2^(d+1) backslashes.
+ * A quote is a delimiter when the backslashes before it are the delimiter count plus
+ * a multiple of 2^(d+1). A quote inside the value has a different count, so it does
+ * not end the value even when a comma or brace follows it.
  */
 function closesString(backslashes: number, delimiterBackslashes: number): boolean {
-  return backslashes >= delimiterBackslashes && (backslashes - delimiterBackslashes) % 2 === 0;
+  if (backslashes < delimiterBackslashes) {
+    return false;
+  }
+  const unit = delimiterBackslashes + 1;
+  if ((unit & (unit - 1)) !== 0) {
+    // Not a power of two: the escape depth is unclear, so do not treat this as a close.
+    return false;
+  }
+  return (backslashes - delimiterBackslashes) % (2 * unit) === 0;
 }
-
 function isSecretKey(name: string): boolean {
   return SECRET_KEY.test(name) && !TOKEN_COUNT_KEY.test(name);
 }
 
-/** True when the quote at quoteIndex is followed by a JSON value terminator. */
-function followedByValueEnd(s: string, quoteIndex: number, delimiterBackslashes = 0): boolean {
-  let i = quoteIndex + 1;
-  while (s[i] === " " || s[i] === "\t") {
-    i++;
-  }
-  const ch = s[i];
-  return (
-    ch === undefined ||
-    ch === "," ||
-    ch === "}" ||
-    ch === "]" ||
-    (delimiterBackslashes === 0 &&
-      (ch === "." || ch === ")" || ch === "!" || ch === "?" || ch === ";")) ||
-    ch === "\n" ||
-    ch === "\r"
-  );
-}
-
-/**
- * A quote that opens a JSON string is preceded by ":", "{", "[" or "," (after the
- * backslashes of its own delimiter). Such a quote starts the next key or value, so it
- * must not be taken as the end of the secret being scanned.
- */
-function opensString(s: string, quoteIndex: number): boolean {
-  let i = quoteIndex - 1;
-  while (i >= 0 && s[i] === BS) {
-    i--;
-  }
-  while (i >= 0 && (s[i] === " " || s[i] === "\t")) {
-    i--;
-  }
-  const ch = s[i];
-  return ch === ":" || ch === "{" || ch === "[" || ch === ",";
-}
 function skipBackslashes(s: string, i: number): number {
   while (s[i] === BS) {
     i++;
@@ -287,10 +262,8 @@ function redactEmbeddedSecrets(value: string): string {
         const next = skipBackslashes(value, e);
         if (value[next] === '"') {
           if (closesString(next - e, valueQuote - c)) {
-            if (!opensString(value, next) && followedByValueEnd(value, next, valueQuote - c)) {
-              close = e;
-              break;
-            }
+            close = e;
+            break;
           }
           e = next + 1;
           continue;
@@ -299,17 +272,14 @@ function redactEmbeddedSecrets(value: string): string {
         continue;
       }
       if (value[e] === '"' && valueQuote === c && closesString(0, 0)) {
-        if (!opensString(value, e) && followedByValueEnd(value, e)) {
-          close = e;
-          break;
-        }
+        close = e;
+        break;
       }
       e++;
     }
     if (close === -1) {
-      // No closing quote is followed by a JSON terminator. The real end may be
-      // unrecognizable, so redact through the end of the text instead of
-      // stopping at a candidate that could sit inside the secret.
+      // No closing delimiter quote was found. The real end is unknown, so redact
+      // through the end of the text instead of stopping at a quote inside the secret.
       out += value.slice(i, valueQuote + 1) + "[REDACTED]";
       i = value.length;
       break;
