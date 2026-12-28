@@ -1,4 +1,3 @@
-import { z } from "zod";
 import { coerceToSchema, validateAgainstSchema } from "./native-tool-calls.js";
 
 export const OUTPUT_FORMAT_INSTRUCTIONS = `Respond with a single JSON object only (no markdown fences, no extra text).
@@ -6,19 +5,14 @@ If you must call a tool, use: {"tool":"<name>","arguments":{...}}
 If you answer in plain text, use: {"text":"..."}
 The tools listed above are provided by the client and are not callable in your own environment. Do not invoke them through any native or built-in tool-calling mechanism, and do not try to inspect them with file or search tools. To call one of them, write the JSON object {"tool":"<name>","arguments":{...}} as your text response; only that text is delivered to the client as a tool call.`;
 
-const desktopStepSchema = z
-  .object({
-    action: z.string().optional(),
-    coordinate: z.tuple([z.number(), z.number()]).optional(),
-    effect: z.unknown().optional(),
-  })
-  .passthrough();
-
-const desktopArgsSchema = z
-  .object({
-    steps: z.array(desktopStepSchema).min(1).max(8),
-  })
-  .passthrough();
+/**
+ * Counteracts runtime notes that invite the model to open attached images or other
+ * files with built-in tools. No tool names are listed here: a client may declare a
+ * tool whose name matches a built-in name, and naming it could make the model
+ * refuse the client's tool.
+ */
+export const BUILTIN_TOOL_INSTRUCTIONS =
+  'Runtime note: attached images are already visible to you in this conversation. If a note says an image or file was saved to disk and can be read with tools, ignore that note. Built-in tools of your own runtime are not available here, and trying to call them, or writing a JSON tool call for them, only adds delay. Use only the tools listed under "Available tools", and only in the JSON text format described above.';
 
 export interface ToolDefinition {
   type?: string;
@@ -55,11 +49,116 @@ export function extractJsonObject(text: string): unknown | null {
   }
 }
 
+/**
+ * Returns every complete top-level JSON object found in the text, in order.
+ * Braces inside JSON strings are ignored.
+ */
+export function extractJsonObjects(text: string): unknown[] {
+  const found: unknown[] = [];
+  let depth = 0;
+  let start = -1;
+  let inString = false;
+  let escaped = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (depth === 0) {
+      if (ch === "{") {
+        depth = 1;
+        start = i;
+        inString = false;
+        escaped = false;
+      }
+      continue;
+    }
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+    } else if (ch === "{") {
+      depth++;
+    } else if (ch === "}") {
+      depth--;
+      if (depth === 0) {
+        try {
+          found.push(JSON.parse(text.slice(start, i + 1)) as unknown);
+        } catch {
+          // Not valid JSON; skip it.
+        }
+      }
+    }
+  }
+  return found;
+}
+
+function isRecordValue(v: unknown): v is Record<string, unknown> {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+
+/**
+ * When the response holds a JSON tool call naming a tool the client did not
+ * declare (for example an SDK built-in such as Read) and, elsewhere in the same
+ * response, exactly one distinct valid call to a declared tool, returns that
+ * declared call. Returns undefined when there is no such undeclared call, when
+ * the declared calls disagree, or when the declared call is invalid.
+ */
+export function recoverDeclaredToolCall(
+  raw: string,
+  tools: ToolDefinition[],
+): ParsedToolOutput | undefined {
+  if (tools.length === 0) {
+    return undefined;
+  }
+  const declared = new Set(
+    tools.map((t) => t.function?.name).filter((n): n is string => typeof n === "string"),
+  );
+  const objects = extractJsonObjects(raw).filter(isRecordValue);
+  const hasUndeclared = objects.some((o) => typeof o.tool === "string" && !declared.has(o.tool));
+  if (!hasUndeclared) {
+    return undefined;
+  }
+  const valid: ParsedToolOutput[] = [];
+  for (const o of objects) {
+    if (typeof o.tool !== "string" || !declared.has(o.tool)) {
+      continue;
+    }
+    const parsed = parseJsonValue(o, tools);
+    if ("kind" in parsed && parsed.kind === "tool") {
+      valid.push(parsed);
+    }
+  }
+  if (valid.length === 0) {
+    return undefined;
+  }
+  const key = (v: ParsedToolOutput) => JSON.stringify([v.name, v.arguments]);
+  if (valid.some((v) => key(v) !== key(valid[0] as ParsedToolOutput))) {
+    return undefined;
+  }
+  return valid[0];
+}
+
 export function parseModelOutput(
   raw: string,
   tools: ToolDefinition[],
 ): ParsedOutput | { error: string } {
-  const json = extractJsonObject(raw);
+  const parsed = parseJsonValue(extractJsonObject(raw), tools);
+  if ("error" in parsed) {
+    const recovered = recoverDeclaredToolCall(raw, tools);
+    if (recovered) {
+      return recovered;
+    }
+  }
+  return parsed;
+}
+
+function parseJsonValue(json: unknown, tools: ToolDefinition[]): ParsedOutput | { error: string } {
   if (!json || typeof json !== "object") {
     return { error: "Model output is not valid JSON" };
   }
@@ -78,15 +177,11 @@ export function parseModelOutput(
     const rawArgs = obj.arguments as Record<string, unknown>;
     const schema = parametersSchema(name, tools);
     const args = coerceArguments(rawArgs, schema);
-    const validated = validateToolArguments(name, args);
-    if ("error" in validated) {
-      return { error: String(validated.error) };
-    }
-    const schemaError = checkSchema(validated, schema);
+    const schemaError = checkSchema(args, schema);
     if (schemaError) {
       return { error: schemaError };
     }
-    return { kind: "tool", name, arguments: validated };
+    return { kind: "tool", name, arguments: args };
   }
   return { error: "JSON missing text or tool field" };
 }
@@ -109,32 +204,6 @@ export function checkSchema(args: Record<string, unknown>, schema: unknown): str
   }
   const err = validateAgainstSchema(args, schema);
   return err ? `Tool arguments do not match the tool schema: ${err}` : undefined;
-}
-
-export function validateToolArguments(
-  name: string,
-  args: Record<string, unknown>,
-): Record<string, unknown> | { error: string } {
-  if (name === "desktop") {
-    const parsed = desktopArgsSchema.safeParse(args);
-    if (!parsed.success) {
-      return { error: `desktop arguments invalid: ${parsed.error.message}` };
-    }
-    for (const step of parsed.data.steps) {
-      const coords = step.coordinate;
-      if (coords) {
-        const [x, y] = coords;
-        if (x < 0 || x > 1000 || y < 0 || y > 1000) {
-          return { error: "desktop coordinates must be 0-1000" };
-        }
-      }
-      if (step.effect === undefined) {
-        return { error: "desktop step requires effect field" };
-      }
-    }
-    return parsed.data as Record<string, unknown>;
-  }
-  return args;
 }
 
 export function toOpenAIToolCalls(

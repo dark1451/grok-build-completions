@@ -337,6 +337,7 @@ export class ChatHandler {
           apiKey: this.apiKey,
           signal: options.signal,
           tools,
+          includeHostSettings: this.profile.includeHostSettings,
         });
       } catch (err) {
         trace?.attemptError(err instanceof Error ? err.message : String(err));
@@ -454,6 +455,7 @@ export class ChatHandler {
               apiKey: this.apiKey,
               signal: options.signal,
               tools,
+              includeHostSettings: this.profile.includeHostSettings,
             });
             let next = await iter.next();
             while (!next.done) {
@@ -473,6 +475,7 @@ export class ChatHandler {
               apiKey: this.apiKey,
               signal: options.signal,
               tools,
+              includeHostSettings: this.profile.includeHostSettings,
             });
             let next = await iter.next();
             while (!next.done) {
@@ -510,6 +513,7 @@ export class ChatHandler {
               apiKey: this.apiKey,
               signal: options.signal,
               tools,
+              includeHostSettings: this.profile.includeHostSettings,
             });
             rawText = result.text;
             nativeToolCalls = result.nativeToolCalls;

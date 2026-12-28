@@ -34,12 +34,12 @@ function tempProfile(port: number) {
   process.env.GROK_BUILD_API_KEY = "test-key";
   const profile = loadDefaultProfile({ configPath, port });
   const store = new TokenStore(dir);
-  const { plain } = store.create("default", "opensky", "12m");
+  const { plain } = store.create("default", "client", "12m");
   return { profile, store, token: plain };
 }
 
 describe("HTTP contract", () => {
-  it("Opensky connection test: models then image chat without tool_calls", async () => {
+  it("Client connection test: models then image chat without tool_calls", async () => {
     const port = 47_900 + Math.floor(Math.random() * 100);
     const { profile, store, token } = tempProfile(port);
     const adapter = new MockSdkAdapter([{ id: "grok-4.7" }], () =>
@@ -130,12 +130,12 @@ describe("HTTP contract", () => {
     }
   });
 
-  it("returns one desktop tool_call", async () => {
+  it("returns one screen tool_call", async () => {
     const port = 48_000 + Math.floor(Math.random() * 100);
     const { profile, store, token } = tempProfile(port);
     const adapter = new MockSdkAdapter([{ id: "grok-4.7" }], () =>
       JSON.stringify({
-        tool: "desktop",
+        tool: "screen",
         arguments: { steps: [{ action: "click", coordinate: [500, 500], effect: "left" }] },
       }),
     );
@@ -151,7 +151,7 @@ describe("HTTP contract", () => {
           model: "grok-4.7",
           messages: [{ role: "user", content: "go" }],
           tools: [
-            { type: "function", function: { name: "desktop", parameters: { type: "object" } } },
+            { type: "function", function: { name: "screen", parameters: { type: "object" } } },
           ],
         }),
       });
@@ -159,7 +159,7 @@ describe("HTTP contract", () => {
         choices: Array<{ message: { tool_calls?: Array<{ function: { name: string } }> } }>;
       };
       expect(json.choices[0]?.message.tool_calls?.length).toBe(1);
-      expect(json.choices[0]?.message.tool_calls?.[0]?.function.name).toBe("desktop");
+      expect(json.choices[0]?.message.tool_calls?.[0]?.function.name).toBe("screen");
     } finally {
       await handle.close();
     }

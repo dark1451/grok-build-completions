@@ -22,6 +22,11 @@ export interface CompletionRequest {
   cwd: string;
   apiKey: string;
   signal?: AbortSignal;
+  /**
+   * Load ambient settings (rules, skills, plugins) from the host machine.
+   * Omitted or false: the SDK loads none of them.
+   */
+  includeHostSettings?: boolean;
 }
 
 export interface CompletionResult {

@@ -24,6 +24,11 @@ export interface ProfileConfig {
   poolSize?: number;
   tokenDefaultExpiry?: TokenExpiryOption;
   stateDir?: string;
+  /**
+   * Load ambient settings (rules, skills, plugins) from the host machine into
+   * each completion. Default false.
+   */
+  includeHostSettings?: boolean;
 }
 
 export interface ModelMapEntry {
@@ -57,6 +62,8 @@ export interface ResolvedProfile {
   poolSize: number;
   tokenDefaultExpiry: TokenExpiryOption;
   stateDir: string;
+  /** Load ambient host settings into each completion. Default false. */
+  includeHostSettings: boolean;
   configPath: string;
   dataDir: string;
 }
