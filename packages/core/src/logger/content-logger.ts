@@ -157,8 +157,7 @@ function followedByValueEnd(s: string, quoteIndex: number, delimiterBackslashes 
     (delimiterBackslashes === 0 &&
       (ch === "." || ch === ")" || ch === "!" || ch === "?" || ch === ";")) ||
     ch === "\n" ||
-    ch === "\r" ||
-    ch === BS
+    ch === "\r"
   );
 }
 

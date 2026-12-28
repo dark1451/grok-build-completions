@@ -178,4 +178,31 @@ describe("bugbot round 2 redaction", () => {
     expect(out).not.toContain("more words");
     expect(out).not.toContain("next line stays");
   });
+  it("does not end an escaped secret at the next escaped value that starts with a backslash", () => {
+    const bs = String.fromCharCode(92);
+    const q1 = bs + '"';
+    const text =
+      "{" +
+      q1 +
+      "password" +
+      q1 +
+      ":" +
+      q1 +
+      "first" +
+      q1 +
+      "." +
+      "," +
+      q1 +
+      "token" +
+      q1 +
+      ":" +
+      q1 +
+      bs +
+      bs +
+      "tailSECRET" +
+      q1 +
+      "}";
+    const out = redactString("prompt " + text);
+    expect(out).not.toContain("tailSECRET");
+  });
 });
