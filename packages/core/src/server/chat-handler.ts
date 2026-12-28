@@ -159,13 +159,24 @@ function validateNativeArguments(
 }
 
 function parseAttemptOutput(result: CompletionResult, tools: ToolDefinition[]): ParsedAttempt {
+  const fromText = parseModelOutput(result.text, tools);
   if (tools.length > 0 && result.nativeToolCalls && result.nativeToolCalls.length > 0) {
     const native = parseNativeToolCalls(result.nativeToolCalls, tools);
+    if (native && !("error" in native)) {
+      return native;
+    }
+    // A native call that does not validate does not discard a valid JSON tool
+    // call or text answer the model also wrote.
+    // Only a valid text-format tool call replaces it; a text answer may be the
+    // refusal that follows the failed native call, so the native error goes to repair.
+    if (native && !("error" in fromText) && fromText.kind === "tool") {
+      return fromText;
+    }
     if (native) {
       return native;
     }
   }
-  return parseModelOutput(result.text, tools);
+  return fromText;
 }
 
 function toolSummary(tools: ToolDefinition[]): Array<Record<string, unknown>> {
@@ -520,7 +531,11 @@ export class ChatHandler {
         if ("error" in parsed) {
           lastError = parsed.error;
           trace?.attemptError(parsed.error);
-          if (streamedDeltas) {
+          // Plain preamble text forwarded before a native call is not an answer,
+          // so a failed native call can still be repaired like the non-streaming path.
+          const onlyPreambleStreamed =
+            streamedDeltas && envelopeStreamed === "" && (nativeToolCalls?.length ?? 0) > 0;
+          if (streamedDeltas && !onlyPreambleStreamed) {
             trace?.finish({ kind: "error", error: lastError });
             writer.writeError(HTTP.apiError(lastError).body);
             return;

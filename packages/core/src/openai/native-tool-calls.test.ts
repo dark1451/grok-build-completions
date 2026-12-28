@@ -62,13 +62,56 @@ describe("native tool call normalization", () => {
     });
   });
 
-  it("matches declared names exactly, then unambiguously by case", () => {
-    const declared = new Set(["screen", "Other"]);
+  it("matches declared names exactly, so built-ins like Read are not captured", () => {
+    const declared = new Set(["screen", "read"]);
     expect(matchDeclaredToolName("screen", declared)).toBe("screen");
-    expect(matchDeclaredToolName("Screen", declared)).toBe("screen");
+    expect(matchDeclaredToolName("Screen", declared)).toBeUndefined();
     expect(matchDeclaredToolName("Read", declared)).toBeUndefined();
-    expect(matchDeclaredToolName("x", new Set(["X", "x"]))).toBe("x");
-    expect(matchDeclaredToolName("X", new Set(["x"]))).toBe("x");
+    expect(matchDeclaredToolName("read", declared)).toBe("read");
+  });
+
+  it("does not coerce a string when the schema also allows string", () => {
+    expect(coerceToSchema("[1]", { type: ["string", "array"] })).toBe("[1]");
+  });
+
+  it("compares enum objects regardless of key order", () => {
+    expect(validateAgainstSchema({ b: 2, a: 1 }, { enum: [{ a: 1, b: 2 }] })).toBeUndefined();
+  });
+
+  it("validates tuple item schemas and patternProperties", () => {
+    expect(
+      validateAgainstSchema([1, "a"], {
+        type: "array",
+        items: [{ type: "number" }, { type: "string" }],
+      }),
+    ).toBeUndefined();
+    expect(
+      validateAgainstSchema([1, 2], {
+        type: "array",
+        items: [{ type: "number" }, { type: "string" }],
+      }),
+    ).toContain("string");
+    expect(
+      validateAgainstSchema(
+        { x1: "a" },
+        {
+          type: "object",
+          properties: {},
+          patternProperties: { "^x": { type: "string" } },
+          additionalProperties: false,
+        },
+      ),
+    ).toBeUndefined();
+  });
+
+  it("keeps an own __proto__ argument while coercing", () => {
+    const input = JSON.parse('{"__proto__": {"steps": "[1]"}, "steps": "[2]"}');
+    const out = coerceToSchema(input, {
+      type: "object",
+      properties: { steps: { type: "array" } },
+    }) as Record<string, unknown>;
+    expect(Object.hasOwn(out, "__proto__")).toBe(true);
+    expect(out.steps).toEqual([2]);
   });
 });
 

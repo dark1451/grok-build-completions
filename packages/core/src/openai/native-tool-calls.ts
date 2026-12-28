@@ -16,19 +16,15 @@ export function declaredToolNames(tools: ToolDefinition[]): Set<string> {
 
 /**
  * Returns the declared tool name a native call refers to, or undefined.
- * SDK built-in tool names are capitalized (Read, Grep), so an exact match wins;
- * a case-insensitive match is accepted only when it is unambiguous.
+ * Matching is exact: SDK built-in tool names are capitalized (Read, Grep), so a
+ * case-insensitive match could capture a built-in call as a client tool named
+ * e.g. "read".
  */
 export function matchDeclaredToolName(
   called: string,
   declared: ReadonlySet<string>,
 ): string | undefined {
-  if (declared.has(called)) {
-    return called;
-  }
-  const lower = called.toLowerCase();
-  const hits = [...declared].filter((n) => n.toLowerCase() === lower);
-  return hits.length === 1 ? hits[0] : undefined;
+  return declared.has(called) ? called : undefined;
 }
 
 export function parametersSchemaFor(name: string, tools: ToolDefinition[]): unknown {
@@ -72,7 +68,12 @@ function parseJsonString(value: string): unknown {
 export function coerceToSchema(value: unknown, schema: unknown): unknown {
   const types = schemaTypes(schema);
   let v = value;
-  if (typeof v === "string" && (types.includes("array") || types.includes("object"))) {
+  const allowsString = types.includes("string");
+  if (
+    typeof v === "string" &&
+    !allowsString &&
+    (types.includes("array") || types.includes("object"))
+  ) {
     const parsed = parseJsonString(v);
     if (parsed !== undefined) {
       v = parsed;
@@ -80,13 +81,21 @@ export function coerceToSchema(value: unknown, schema: unknown): unknown {
   }
   if (Array.isArray(v) && isRecord(schema) && schema.items !== undefined) {
     const items = schema.items;
-    return v.map((item) => coerceToSchema(item, Array.isArray(items) ? undefined : items));
+    if (Array.isArray(items)) {
+      return v.map((item, i) => (i < items.length ? coerceToSchema(item, items[i]) : item));
+    }
+    return v.map((item) => coerceToSchema(item, items));
   }
   if (isRecord(v) && isRecord(schema) && isRecord(schema.properties)) {
     const props = schema.properties;
     const out: Record<string, unknown> = {};
     for (const [k, val] of Object.entries(v)) {
-      out[k] = Object.hasOwn(props, k) ? coerceToSchema(val, props[k]) : val;
+      Object.defineProperty(out, k, {
+        value: Object.hasOwn(props, k) ? coerceToSchema(val, props[k]) : val,
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
     }
     return out;
   }
@@ -140,8 +149,20 @@ function typeMatches(value: unknown, type: string): boolean {
   }
 }
 
+/** JSON Schema equality: object key order does not matter. */
 function deepEqual(a: unknown, b: unknown): boolean {
-  return JSON.stringify(a) === JSON.stringify(b);
+  if (a === b) {
+    return true;
+  }
+  if (Array.isArray(a) && Array.isArray(b)) {
+    return a.length === b.length && a.every((x, i) => deepEqual(x, b[i]));
+  }
+  if (isRecord(a) && isRecord(b)) {
+    const ka = Object.keys(a);
+    const kb = Object.keys(b);
+    return ka.length === kb.length && ka.every((k) => Object.hasOwn(b, k) && deepEqual(a[k], b[k]));
+  }
+  return false;
 }
 
 /**
@@ -209,9 +230,14 @@ export function validateAgainstSchema(
     if (typeof schema.maxItems === "number" && value.length > schema.maxItems) {
       return `${path} must have at most ${schema.maxItems} items`;
     }
-    if (schema.items !== undefined && !Array.isArray(schema.items)) {
+    if (schema.items !== undefined) {
+      const items = schema.items;
       for (let i = 0; i < value.length; i++) {
-        const err = validateAgainstSchema(value[i], schema.items, `${path}[${i}]`);
+        const itemSchema = Array.isArray(items) ? (i < items.length ? items[i] : undefined) : items;
+        if (itemSchema === undefined) {
+          continue;
+        }
+        const err = validateAgainstSchema(value[i], itemSchema, `${path}[${i}]`);
         if (err) {
           return err;
         }
@@ -236,9 +262,36 @@ export function validateAgainstSchema(
         }
       }
     }
+    const patterns = isRecord(schema.patternProperties) ? schema.patternProperties : {};
+    for (const [key, val] of Object.entries(value)) {
+      if (Object.hasOwn(props, key)) {
+        continue;
+      }
+      for (const [pattern, sub] of Object.entries(patterns)) {
+        let re: RegExp | undefined;
+        try {
+          re = new RegExp(pattern);
+        } catch {
+          re = undefined;
+        }
+        if (re?.test(key)) {
+          const err = validateAgainstSchema(val, sub, `${path}.${key}`);
+          if (err) {
+            return err;
+          }
+        }
+      }
+    }
     if (schema.additionalProperties !== undefined) {
       for (const [key, val] of Object.entries(value)) {
-        if (!Object.hasOwn(props, key)) {
+        const matchesPattern = Object.keys(patterns).some((pattern) => {
+          try {
+            return new RegExp(pattern).test(key);
+          } catch {
+            return false;
+          }
+        });
+        if (!Object.hasOwn(props, key) && !matchesPattern) {
           const err = validateAgainstSchema(val, schema.additionalProperties, `${path}.${key}`);
           if (err) {
             return err;

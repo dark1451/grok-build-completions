@@ -39,7 +39,12 @@ export function nativeToolCallsInMessage(
         }
       }
     }
-  } else if (m.type === "tool_call" && typeof m.name === "string" && m.args !== undefined) {
+  } else if (
+    m.type === "tool_call" &&
+    typeof m.name === "string" &&
+    m.args !== undefined &&
+    (m.truncated as { args?: boolean } | undefined)?.args !== true
+  ) {
     const name = matchDeclaredToolName(m.name, declared);
     if (name) {
       found.push({ name, arguments: m.args });

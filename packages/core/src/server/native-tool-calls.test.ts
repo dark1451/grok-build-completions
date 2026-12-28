@@ -167,7 +167,10 @@ describe("native tool calls from the SDK", () => {
     const port = 46_550 + Math.floor(Math.random() * 100);
     const { profile, store, token } = tempProfile(port);
     const adapter = new MockSdkAdapter({
-      responder: (_req) => JSON.stringify({ tool: "screen", arguments: { steps: [{ w: 5 }] } }),
+      responder: () =>
+        adapter.calls === 1
+          ? JSON.stringify({ text: "the tool is unavailable" })
+          : JSON.stringify({ tool: "screen", arguments: { steps: [{ w: 5 }] } }),
       nativeToolCallsFor: (_req, i) =>
         i === 0 ? [{ name: "screen", arguments: { steps: [{ w: 5000 }] } }] : undefined,
     });
