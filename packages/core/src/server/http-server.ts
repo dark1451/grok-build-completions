@@ -11,6 +11,8 @@ import type { TokenStore } from "../tokens/store.js";
 import type { ResolvedProfile } from "../types/profile.js";
 import { type ChatCompletionRequest, ChatHandler, ServerError } from "./chat-handler.js";
 import { ModelsCache } from "./models-cache.js";
+import { ResponseSessionStore, type ResponseSessionStoreOptions } from "./response-store.js";
+import { type ResponsesCreateRequest, ResponsesHandler } from "./responses-handler.js";
 
 const MAX_BODY_BYTES = 20 * 1024 * 1024;
 
@@ -24,6 +26,7 @@ export interface CreateServerOptions {
   profile: ResolvedProfile;
   adapter: SdkAdapter;
   tokenStore: TokenStore;
+  responseStoreOptions?: ResponseSessionStoreOptions;
 }
 
 export async function createHttpServer(options: CreateServerOptions): Promise<HttpServerHandle> {
@@ -44,6 +47,8 @@ export async function createHttpServer(options: CreateServerOptions): Promise<Ht
     log.info("content logging enabled", { file: contentLog.filePath });
   }
   const chat = new ChatHandler(profile, adapter, apiKey, log, contentLog);
+  const responseStore = new ResponseSessionStore(options.responseStoreOptions);
+  const responses = new ResponsesHandler(profile, adapter, apiKey, log, responseStore);
 
   const server = http.createServer(async (req, res) => {
     const requestId = cryptoRandomId();
@@ -104,6 +109,45 @@ export async function createHttpServer(options: CreateServerOptions): Promise<Ht
         return;
       }
 
+      if (url.pathname === "/v1/responses") {
+        if (req.method !== "POST") {
+          sendJson(res, 405, HTTP.methodNotAllowed("Only POST is allowed for /v1/responses").body);
+          return;
+        }
+        await handleResponsesCreate(req, res, { profile, tokenStore, responses, log, requestId });
+        return;
+      }
+
+      const responseIdMatch = matchSingleSegment(url.pathname, "/v1/responses/");
+      if (responseIdMatch !== null) {
+        if (req.method === "GET") {
+          await handleResponseGet(req, res, responseIdMatch, {
+            profile,
+            tokenStore,
+            responseStore,
+            log,
+            requestId,
+          });
+          return;
+        }
+        if (req.method === "DELETE") {
+          await handleResponseDelete(req, res, responseIdMatch, {
+            profile,
+            tokenStore,
+            responseStore,
+            log,
+            requestId,
+          });
+          return;
+        }
+        sendJson(
+          res,
+          405,
+          HTTP.methodNotAllowed("Only GET and DELETE are allowed for /v1/responses/{id}").body,
+        );
+        return;
+      }
+
       sendJson(
         res,
         404,
@@ -125,10 +169,12 @@ export async function createHttpServer(options: CreateServerOptions): Promise<Ht
   return {
     server,
     port: addr.port,
-    close: () =>
-      new Promise((resolve, reject) => {
+    close: async () => {
+      await responseStore.closeAll();
+      await new Promise<void>((resolve, reject) => {
         server.close((e) => (e ? reject(e) : resolve()));
-      }),
+      });
+    },
   };
 }
 
@@ -276,25 +322,11 @@ async function handleChat(
     return;
   }
 
-  let rawBody: unknown;
-  try {
-    rawBody = JSON.parse(await readBody(req, MAX_BODY_BYTES)) as unknown;
-  } catch (e) {
-    const msg = e instanceof Error ? e.message : "Invalid JSON";
-    if (msg.includes("too large")) {
-      sendJson(res, 413, HTTP.payloadTooLarge(msg).body);
-      return;
-    }
-    sendJson(res, 400, HTTP.badRequest(msg).body);
+  const parsed = await parseJsonObjectBody(req, res);
+  if (!parsed) {
     return;
   }
-
-  if (!rawBody || typeof rawBody !== "object" || Array.isArray(rawBody)) {
-    sendJson(res, 400, HTTP.badRequest("Request body must be a JSON object").body);
-    return;
-  }
-  const body = rawBody as ChatCompletionRequest;
-
+  const body = parsed as unknown as ChatCompletionRequest;
   if (!Array.isArray(body.messages)) {
     sendJson(res, 400, HTTP.badRequest("messages is required", "messages").body);
     return;
@@ -325,22 +357,173 @@ async function handleChat(
       ctx.tokenStore.touchLastUsed(auth.tokenId);
     }
   } catch (err) {
-    if (res.headersSent) {
-      ctx.log.error("stream error after headers", { requestId: ctx.requestId, error: String(err) });
-      return;
-    }
-    if (err instanceof ServerError) {
-      sendJson(res, err.status, openAIError(err.message, err.type, err.code, err.param));
-      return;
-    }
-    if (controller.signal.aborted) {
-      sendJson(res, 504, HTTP.timeout("Request timed out").body);
-      return;
-    }
-    sendJson(res, 502, HTTP.apiError(err instanceof Error ? err.message : "SDK error").body);
+    handleStreamOrJsonError(res, err, controller, ctx.log, ctx.requestId);
   } finally {
     clearTimeout(timeout);
   }
+}
+
+async function handleResponsesCreate(
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+  ctx: {
+    profile: ResolvedProfile;
+    tokenStore: TokenStore;
+    responses: ResponsesHandler;
+    log: JsonLogger;
+    requestId: string;
+  },
+): Promise<void> {
+  const auth = requireAuth(ctx.profile, ctx.tokenStore, req, ctx.log, ctx.requestId);
+  if (!auth.ok) {
+    sendJson(res, 401, auth.body);
+    return;
+  }
+
+  const parsed = await parseJsonObjectBody(req, res);
+  if (!parsed) {
+    return;
+  }
+  const body = parsed as unknown as ResponsesCreateRequest;
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), ctx.profile.requestTimeoutMs);
+  const abortRequest = (): void => controller.abort();
+  req.on("close", abortRequest);
+  req.on("aborted", abortRequest);
+
+  try {
+    if (body.stream === true) {
+      res.on("close", abortRequest);
+      await ctx.responses.handleStream(
+        body,
+        { requestId: ctx.requestId, signal: controller.signal },
+        res,
+      );
+    } else {
+      const responseObj = await ctx.responses.handle(body, {
+        requestId: ctx.requestId,
+        signal: controller.signal,
+      });
+      sendJson(res, 200, responseObj);
+    }
+    if (auth.tokenId !== "override") {
+      ctx.tokenStore.touchLastUsed(auth.tokenId);
+    }
+  } catch (err) {
+    handleStreamOrJsonError(res, err, controller, ctx.log, ctx.requestId);
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+async function handleResponseGet(
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+  responseId: string,
+  ctx: {
+    profile: ResolvedProfile;
+    tokenStore: TokenStore;
+    responseStore: ResponseSessionStore;
+    log: JsonLogger;
+    requestId: string;
+  },
+): Promise<void> {
+  const auth = requireAuth(ctx.profile, ctx.tokenStore, req, ctx.log, ctx.requestId);
+  if (!auth.ok) {
+    sendJson(res, 401, auth.body);
+    return;
+  }
+  const found = await ctx.responseStore.getResponse(responseId);
+  if (auth.tokenId !== "override") {
+    ctx.tokenStore.touchLastUsed(auth.tokenId);
+  }
+  if (!found) {
+    sendJson(
+      res,
+      404,
+      HTTP.notFound(`Response '${responseId}' not found`, "response_id", "not_found").body,
+    );
+    return;
+  }
+  sendJson(res, 200, found);
+}
+
+async function handleResponseDelete(
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+  responseId: string,
+  ctx: {
+    profile: ResolvedProfile;
+    tokenStore: TokenStore;
+    responseStore: ResponseSessionStore;
+    log: JsonLogger;
+    requestId: string;
+  },
+): Promise<void> {
+  const auth = requireAuth(ctx.profile, ctx.tokenStore, req, ctx.log, ctx.requestId);
+  if (!auth.ok) {
+    sendJson(res, 401, auth.body);
+    return;
+  }
+  const deleted = await ctx.responseStore.delete(responseId);
+  if (auth.tokenId !== "override") {
+    ctx.tokenStore.touchLastUsed(auth.tokenId);
+  }
+  if (!deleted) {
+    sendJson(
+      res,
+      404,
+      HTTP.notFound(`Response '${responseId}' not found`, "response_id", "not_found").body,
+    );
+    return;
+  }
+  sendJson(res, 200, { id: responseId, object: "response", deleted: true });
+}
+
+async function parseJsonObjectBody(
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+): Promise<Record<string, unknown> | null> {
+  let rawBody: unknown;
+  try {
+    rawBody = JSON.parse(await readBody(req, MAX_BODY_BYTES)) as unknown;
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : "Invalid JSON";
+    if (msg.includes("too large")) {
+      sendJson(res, 413, HTTP.payloadTooLarge(msg).body);
+      return null;
+    }
+    sendJson(res, 400, HTTP.badRequest(msg).body);
+    return null;
+  }
+  if (!rawBody || typeof rawBody !== "object" || Array.isArray(rawBody)) {
+    sendJson(res, 400, HTTP.badRequest("Request body must be a JSON object").body);
+    return null;
+  }
+  return rawBody as Record<string, unknown>;
+}
+
+function handleStreamOrJsonError(
+  res: http.ServerResponse,
+  err: unknown,
+  controller: AbortController,
+  log: JsonLogger,
+  requestId: string,
+): void {
+  if (res.headersSent) {
+    log.error("stream error after headers", { requestId, error: String(err) });
+    return;
+  }
+  if (err instanceof ServerError) {
+    sendJson(res, err.status, openAIError(err.message, err.type, err.code, err.param));
+    return;
+  }
+  if (controller.signal.aborted) {
+    sendJson(res, 504, HTTP.timeout("Request timed out").body);
+    return;
+  }
+  sendJson(res, 502, HTTP.apiError(err instanceof Error ? err.message : "SDK error").body);
 }
 
 function requireAuth(

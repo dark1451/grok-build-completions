@@ -51,12 +51,31 @@ export interface CompletionStreamDelta {
   delta: string;
 }
 
+export interface CreateSessionOptions {
+  modelId: string;
+  modelParams?: Record<string, unknown>;
+  cwd: string;
+  apiKey: string;
+  signal?: AbortSignal;
+}
+
+/** A reusable SDK agent session kept alive across /v1/responses turns. */
+export interface SdkSession {
+  readonly id: string;
+  complete(request: CompletionRequest): Promise<CompletionResult>;
+  streamCompletion(
+    request: CompletionRequest,
+  ): AsyncGenerator<CompletionStreamDelta, CompletionResult>;
+  dispose(): Promise<void>;
+}
+
 export interface SdkAdapter {
   listModels(apiKey: string, signal?: AbortSignal): Promise<ModelInfo[]>;
   complete(request: CompletionRequest): Promise<CompletionResult>;
   streamCompletion(
     request: CompletionRequest,
   ): AsyncGenerator<CompletionStreamDelta, CompletionResult>;
+  createSession?(options: CreateSessionOptions): Promise<SdkSession>;
 }
 
 export function resolveModelId(

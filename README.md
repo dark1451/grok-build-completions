@@ -88,13 +88,19 @@ curl -sS http://127.0.0.1:47831/v1/chat/completions \
 
 ## OpenAI API 호환 범위
 
-텍스트 생성 표면(`GET /v1/models`, `GET /v1/models/{id}`, `POST /v1/chat/completions`)을 지원합니다. 이미지 생성·음성·임베딩 등 지원하지 않는 경로는 OpenAI 형식의 HTTP 404(`code: "unknown_url"`), 잘못된 HTTP 메서드는 HTTP 405로 응답합니다.
+텍스트 생성 표면(`GET /v1/models`, `GET /v1/models/{id}`, `POST /v1/chat/completions`, `POST /v1/responses`, `GET/DELETE /v1/responses/{id}`)을 지원합니다. 이미지 생성·음성·임베딩 등 지원하지 않는 경로는 OpenAI 형식의 HTTP 404(`code: "unknown_url"`), 잘못된 HTTP 메서드는 HTTP 405로 응답합니다.
 
 ### `POST /v1/chat/completions`
 
 - **지원:** `model`, `messages`(텍스트 및 `data:` 이미지 URL), `tools`(`type: "function"`), `tool_choice`(`"none"`, `"auto"`, `"required"`, `{"type":"function","function":{"name":"..."}}`), `parallel_tool_calls`(기본 `true`, 다중 `tool_calls` 반환), `stop`(문자열 또는 최대 4개 배열, 스트리밍 경계 포함), `max_tokens` / `max_completion_tokens`(`@cursor/sdk` `limits.maxOutputTokens`로 전달; SDK 특성상 모델 호출 종료 후 검사하므로 단일 호출이 상한을 넘길 수 있음), `response_format`(`text`, `json_object`, `json_schema` 검증 및 복구 재시도), `stream`, `stream_options.include_usage`, 응답 `usage`·`system_fingerprint`·`finish_reason`(`stop`, `tool_calls`, `length`).
 - **400 오류로 거부(결과가 달라지지만 SDK에서 미지원):** `n > 1`, `logprobs: true`, `top_logprobs`, `audio`, `"text"` 이외의 `modalities`, `prediction`, 메시지의 `input_audio` 파트.
 - **수용 후 무시(`@cursor/sdk` 1.7.0에 샘플링 제어 없음):** `temperature`, `top_p`, `seed`, `presence_penalty`, `frequency_penalty`, `logit_bias`, `user`, `metadata`, `store`, `service_tier`, `prompt_cache_key`, `reasoning_effort`, `verbosity`, `safety_identifier`.
+
+### `POST /v1/responses` (`GET /v1/responses/{id}`, `DELETE /v1/responses/{id}`)
+
+- **지원:** `model`, `input`(문자열 또는 `message`·`input_text`·`output_text`·`input_image(data:)`·`function_call`·`function_call_output` 항목 배열), `instructions`, `tools`(`type: "function"`), `tool_choice`, `parallel_tool_calls`, `max_output_tokens`, `text.format`(`text`, `json_object`, `json_schema`), `previous_response_id`(메모리 내 SDK 에이전트 세션 유지, 유휴 15분 TTL / 최대 64개, 만료·삭제·종료 시 `Agent.delete`로 정리, 알 수 없는 ID는 HTTP 404), `store`(`false`면 미저장 및 즉시 정리), `stream`(`response.created`, `response.output_text.delta`, `response.function_call_arguments.delta`, `response.completed` 등 시맨틱 SSE 이벤트).
+- **400 오류로 거부:** `background: true`, `top_logprobs`, `include`의 logprobs, `audio`, `function` 이외의 내장 도구(`web_search`, `file_search` 등), `input_audio`/`input_file`.
+- **수용 후 무시:** `temperature`, `top_p`, `metadata`, `user`, `truncation`, `reasoning`, `service_tier`, `prompt_cache_key`, `safety_identifier`, `max_tool_calls`.
 
 ## 클라이언트 연결
 
