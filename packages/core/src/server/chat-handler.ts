@@ -1,13 +1,18 @@
 import crypto from "node:crypto";
 import type { ServerResponse } from "node:http";
 import { scanToolEnvelope } from "../adapter/json-text-stream.js";
-import type { SdkAdapter } from "../adapter/types.js";
+import type { CompletionResult, SdkAdapter } from "../adapter/types.js";
 import { resolveModelId } from "../adapter/types.js";
 import { isModelAllowed, modelNotAllowedMessage } from "../config/model-allowlist.js";
 import type { ContentLogger } from "../logger/content-logger.js";
 import type { JsonLogger } from "../logger/json-logger.js";
 import { HTTP } from "../openai/errors.js";
 import { isHttpImageUrl, parseDataImageUrl } from "../openai/images.js";
+import {
+  type NativeToolCall,
+  normalizeNativeArguments,
+  parametersSchemaFor,
+} from "../openai/native-tool-calls.js";
 import { type ChatMessage, messagesToPrompt } from "../openai/prompt-builder.js";
 import {
   parseModelOutput,
@@ -110,6 +115,77 @@ class ContentTrace {
       durationMs: Date.now() - this.started,
     });
   }
+}
+
+type ParsedAttempt = ReturnType<typeof parseModelOutput>;
+
+/**
+ * Converts native SDK tool calls for client-declared tools into the same parsed
+ * shape as a JSON text tool call, so both go through the same validation.
+ */
+function parseNativeToolCalls(
+  calls: NativeToolCall[],
+  tools: ToolDefinition[],
+): ParsedAttempt | undefined {
+  const declared = new Set(
+    tools.map((t) => t.function?.name).filter((n): n is string => typeof n === "string"),
+  );
+  const call = calls.find((c) => declared.has(c.name));
+  if (!call) {
+    return undefined;
+  }
+  const schema = parametersSchemaFor(call.name, tools);
+  const args = normalizeNativeArguments(call.arguments, schema);
+  if (!args.ok) {
+    return { error: args.error };
+  }
+  const validated = validateNativeArguments(call.name, args.value, tools);
+  if ("kind" in validated && validated.kind === "tool") {
+    return { kind: "tool", name: call.name, arguments: validated.arguments };
+  }
+  if ("error" in validated) {
+    return { error: String(validated.error) };
+  }
+  return { error: "Native tool call could not be parsed" };
+}
+
+function validateNativeArguments(
+  name: string,
+  args: Record<string, unknown>,
+  tools: ToolDefinition[],
+): ParsedAttempt {
+  // Reuse the text path's validation by wrapping the call in the JSON text format.
+  return parseModelOutput(JSON.stringify({ tool: name, arguments: args }), tools);
+}
+
+function parseAttemptOutput(
+  result: CompletionResult,
+  tools: ToolDefinition[],
+  options: { allowTextToolFallback?: boolean } = {},
+): ParsedAttempt {
+  const fromText = parseModelOutput(result.text, tools);
+  if (tools.length > 0 && result.nativeToolCalls && result.nativeToolCalls.length > 0) {
+    const native = parseNativeToolCalls(result.nativeToolCalls, tools);
+    if (native && !("error" in native)) {
+      return native;
+    }
+    // A native call that does not validate does not discard a valid JSON tool
+    // call or text answer the model also wrote.
+    // Only a valid text-format tool call replaces it; a text answer may be the
+    // refusal that follows the failed native call, so the native error goes to repair.
+    if (
+      options.allowTextToolFallback !== false &&
+      native &&
+      !("error" in fromText) &&
+      fromText.kind === "tool"
+    ) {
+      return fromText;
+    }
+    if (native) {
+      return native;
+    }
+  }
+  return fromText;
 }
 
 function toolSummary(tools: ToolDefinition[]): Array<Record<string, unknown>> {
@@ -260,6 +336,7 @@ export class ChatHandler {
           cwd: this.profile.stateDir,
           apiKey: this.apiKey,
           signal: options.signal,
+          tools,
         });
       } catch (err) {
         trace?.attemptError(err instanceof Error ? err.message : String(err));
@@ -267,7 +344,7 @@ export class ChatHandler {
       }
       rawText = result.text;
       trace?.rawOutput(rawText);
-      const parsed = parseModelOutput(rawText, tools);
+      const parsed = parseAttemptOutput(result, tools);
       trace?.parsed(parsed);
       // Without tools the model is not asked for the JSON envelope, so plain text is the answer.
       if (tools.length === 0 && "error" in parsed && rawText.trim()) {
@@ -363,6 +440,7 @@ export class ChatHandler {
         let streamedDeltas = false;
         let envelopeStreamed = "";
         let plainForwarded = 0;
+        let nativeToolCalls: NativeToolCall[] | undefined;
 
         trace?.beginAttempt(attempt, prompt + repairHint, images);
         try {
@@ -375,6 +453,7 @@ export class ChatHandler {
               cwd: this.profile.stateDir,
               apiKey: this.apiKey,
               signal: options.signal,
+              tools,
             });
             let next = await iter.next();
             while (!next.done) {
@@ -393,6 +472,7 @@ export class ChatHandler {
               cwd: this.profile.stateDir,
               apiKey: this.apiKey,
               signal: options.signal,
+              tools,
             });
             let next = await iter.next();
             while (!next.done) {
@@ -419,6 +499,7 @@ export class ChatHandler {
               next = await iter.next();
             }
             rawText = next.value.text;
+            nativeToolCalls = next.value.nativeToolCalls;
           } else {
             const result = await this.adapter.complete({
               prompt: prompt + repairHint,
@@ -428,8 +509,10 @@ export class ChatHandler {
               cwd: this.profile.stateDir,
               apiKey: this.apiKey,
               signal: options.signal,
+              tools,
             });
             rawText = result.text;
+            nativeToolCalls = result.nativeToolCalls;
           }
         } catch (err) {
           trace?.rawOutput(rawText);
@@ -438,7 +521,10 @@ export class ChatHandler {
         }
         trace?.rawOutput(rawText);
 
-        const parsed = parseModelOutput(rawText, tools);
+        const parsed = parseAttemptOutput({ text: rawText, nativeToolCalls }, tools, {
+          // Plain text forwarded earlier may already contain this JSON tool call.
+          allowTextToolFallback: plainForwarded === 0,
+        });
         trace?.parsed(parsed);
         if (tools.length === 0 && "error" in parsed && rawText.trim()) {
           if (!streamedDeltas) {
@@ -457,7 +543,15 @@ export class ChatHandler {
         if ("error" in parsed) {
           lastError = parsed.error;
           trace?.attemptError(parsed.error);
-          if (streamedDeltas) {
+          // Plain preamble text forwarded before a native call is not an answer,
+          // so a failed native call can still be repaired like the non-streaming path.
+          const onlyPreambleStreamed =
+            streamedDeltas &&
+            envelopeStreamed === "" &&
+            // Forwarded plain text containing "{" may be a JSON envelope sent as content.
+            !rawText.includes("{") &&
+            (nativeToolCalls?.length ?? 0) > 0;
+          if (streamedDeltas && !onlyPreambleStreamed) {
             trace?.finish({ kind: "error", error: lastError });
             writer.writeError(HTTP.apiError(lastError).body);
             return;
@@ -493,7 +587,7 @@ export class ChatHandler {
           writer.finish("stop");
           return;
         }
-        if (plainForwarded > 0) {
+        if (plainForwarded > 0 && !(nativeToolCalls && nativeToolCalls.length > 0)) {
           const mixed = "Model output mixed plain text with a tool call";
           trace?.finish({ kind: "error", error: mixed });
           writer.writeError(HTTP.apiError(mixed).body);

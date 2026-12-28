@@ -1,12 +1,21 @@
 import type { ParsedImage } from "../openai/images.js";
+import type { ToolDefinition } from "../openai/tool-emulator.js";
 import type { ModelMapEntry } from "../types/profile.js";
 
 export interface ModelInfo {
   id: string;
 }
 
+/** A tool call the model emitted through the SDK's native tool-use channel. */
+export interface NativeToolCall {
+  name: string;
+  arguments: unknown;
+}
+
 export interface CompletionRequest {
   prompt: string;
+  /** Tools the client declared; native SDK tool calls to these names are captured. */
+  tools?: ToolDefinition[];
   images: ParsedImage[];
   modelId: string;
   modelParams?: Record<string, unknown>;
@@ -17,6 +26,8 @@ export interface CompletionRequest {
 
 export interface CompletionResult {
   text: string;
+  /** Native tool calls captured for client-declared tools, if the model made any. */
+  nativeToolCalls?: NativeToolCall[];
 }
 
 /** One incremental assistant text piece (never cumulative). */

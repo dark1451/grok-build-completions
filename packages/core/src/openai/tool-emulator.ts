@@ -1,8 +1,10 @@
 import { z } from "zod";
+import { coerceToSchema, validateAgainstSchema } from "./native-tool-calls.js";
 
 export const OUTPUT_FORMAT_INSTRUCTIONS = `Respond with a single JSON object only (no markdown fences, no extra text).
 If you must call a tool, use: {"tool":"<name>","arguments":{...}}
-If you answer in plain text, use: {"text":"..."}`;
+If you answer in plain text, use: {"text":"..."}
+The tools listed above are provided by the client and are not callable in your own environment. Do not invoke them through any native or built-in tool-calling mechanism, and do not try to inspect them with file or search tools. To call one of them, write the JSON object {"tool":"<name>","arguments":{...}} as your text response; only that text is delivered to the client as a tool call.`;
 
 const desktopStepSchema = z
   .object({
@@ -73,14 +75,40 @@ export function parseModelOutput(
     if (tools.length > 0 && !allowed.has(name)) {
       return { error: `Tool ${name} is not in the request` };
     }
-    const args = obj.arguments as Record<string, unknown>;
+    const rawArgs = obj.arguments as Record<string, unknown>;
+    const schema = parametersSchema(name, tools);
+    const args = coerceArguments(rawArgs, schema);
     const validated = validateToolArguments(name, args);
     if ("error" in validated) {
       return { error: String(validated.error) };
     }
+    const schemaError = checkSchema(validated, schema);
+    if (schemaError) {
+      return { error: schemaError };
+    }
     return { kind: "tool", name, arguments: validated };
   }
   return { error: "JSON missing text or tool field" };
+}
+
+function parametersSchema(name: string, tools: ToolDefinition[]): unknown {
+  return tools.find((t) => t.function?.name === name)?.function?.parameters;
+}
+
+function coerceArguments(args: Record<string, unknown>, schema: unknown): Record<string, unknown> {
+  const coerced = coerceToSchema(args, schema);
+  return coerced && typeof coerced === "object" && !Array.isArray(coerced)
+    ? (coerced as Record<string, unknown>)
+    : args;
+}
+
+/** Checks arguments against the parameters schema the client sent, when it sent one. */
+export function checkSchema(args: Record<string, unknown>, schema: unknown): string | undefined {
+  if (schema === undefined) {
+    return undefined;
+  }
+  const err = validateAgainstSchema(args, schema);
+  return err ? `Tool arguments do not match the tool schema: ${err}` : undefined;
 }
 
 export function validateToolArguments(
