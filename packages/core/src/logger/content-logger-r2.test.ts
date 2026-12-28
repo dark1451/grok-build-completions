@@ -170,12 +170,12 @@ describe("bugbot round 2 redaction", () => {
     expect(out).not.toContain("hunter2");
     expect(out).toContain("Then the user clicked OK (done)");
   });
-  it("redacts to the end of the line when no closing quote is followed by a terminator, keeping later lines", () => {
+  it("redacts to the end of the text when no closing quote is followed by a terminator", () => {
     const out = redactString(
       'note "password": "hun ter2 tailSECRET" and more words\nnext line stays',
     );
     expect(out).not.toContain("tailSECRET");
     expect(out).not.toContain("more words");
-    expect(out).toContain("next line stays");
+    expect(out).not.toContain("next line stays");
   });
 });

@@ -143,7 +143,7 @@ function isSecretKey(name: string): boolean {
 }
 
 /** True when the quote at quoteIndex is followed by a JSON value terminator. */
-function followedByValueEnd(s: string, quoteIndex: number): boolean {
+function followedByValueEnd(s: string, quoteIndex: number, delimiterBackslashes = 0): boolean {
   let i = quoteIndex + 1;
   while (s[i] === " " || s[i] === "\t") {
     i++;
@@ -154,11 +154,8 @@ function followedByValueEnd(s: string, quoteIndex: number): boolean {
     ch === "," ||
     ch === "}" ||
     ch === "]" ||
-    ch === "." ||
-    ch === ")" ||
-    ch === "!" ||
-    ch === "?" ||
-    ch === ";" ||
+    (delimiterBackslashes === 0 &&
+      (ch === "." || ch === ")" || ch === "!" || ch === "?" || ch === ";")) ||
     ch === "\n" ||
     ch === "\r" ||
     ch === BS
@@ -275,7 +272,7 @@ function redactEmbeddedSecrets(value: string): string {
         const next = skipBackslashes(value, e);
         if (value[next] === '"') {
           if (closesString(next - e, valueQuote - c)) {
-            if (followedByValueEnd(value, next)) {
+            if (followedByValueEnd(value, next, valueQuote - c)) {
               close = e;
               break;
             }
@@ -296,18 +293,11 @@ function redactEmbeddedSecrets(value: string): string {
     }
     if (close === -1) {
       // No closing quote is followed by a JSON terminator. The real end may be
-      // unrecognizable, so redact through the end of this line (or text) instead of
+      // unrecognizable, so redact through the end of the text instead of
       // stopping at a candidate that could sit inside the secret.
-      let lineEnd = value.length;
-      for (let n = valueQuote + 1; n < value.length; n++) {
-        if (value[n] === "\n" || value[n] === "\r") {
-          lineEnd = n;
-          break;
-        }
-      }
       out += value.slice(i, valueQuote + 1) + "[REDACTED]";
-      i = lineEnd;
-      continue;
+      i = value.length;
+      break;
     }
     out += value.slice(i, valueQuote + 1) + "[REDACTED]";
     i = close;
