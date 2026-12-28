@@ -7,7 +7,7 @@ Grok Build Agents SDK(`@cursor/sdk`)를 **OpenAI 호환 HTTP API**로 노출하�
 
 - Node **24.11.0** 이상 (Active LTS, Node 24 전용)
 - Grok Build API 키: [Cursor/Grok Build 대시보드](https://cursor.com)에서 발급 후 **환경 변수**에만 등록 (`GROK_BUILD_API_KEY`)
-- 이 프로그램이 발급하는 **접근 토큰** (Opensky 등 클라이언트용, API 키와 별개)
+- 이 프로그램이 발급하는 **접근 토큰** (OpenAI 호환 클라이언트용, API 키와 별개)
 
 ## 설치
 
@@ -50,10 +50,10 @@ gbc check
 ### 3. 접근 토큰 발급 (한 번만 화면에 표시)
 
 ```bash
-gbc token create --label opensky
+gbc token create --label my-client
 ```
 
-출력된 토큰을 Opensky의 API 키 입력란에 붙여 넣습니다.
+출력된 토큰을 클라이언트의 API 키 입력란에 붙여 넣습니다.
 
 ### 4. 서버 실행
 
@@ -86,7 +86,7 @@ curl -sS http://127.0.0.1:47831/v1/chat/completions \
   -d '{"model":"grok-4.7","stream":true,"messages":[{"role":"user","content":"Hi"}]}'
 ```
 
-## Opensky 연결
+## 클라이언트 연결
 
 - Base URL: `http://127.0.0.1:47831/v1`
 - API 키: `gbc token create`로 받은 **접근 토큰** (Grok Build API 키가 아님)

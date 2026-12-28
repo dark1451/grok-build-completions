@@ -35,7 +35,7 @@ function tempProfile(port: number) {
   process.env.GROK_BUILD_API_KEY = "test-key";
   const profile = loadDefaultProfile({ configPath, port });
   const store = new TokenStore(dir);
-  const { plain } = store.create("default", "opensky", "12m");
+  const { plain } = store.create("default", "client", "12m");
   return { profile, store, token: plain };
 }
 

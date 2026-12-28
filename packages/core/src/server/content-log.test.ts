@@ -44,7 +44,7 @@ function tempProfile(port: number, extra: Record<string, unknown> = {}) {
   process.env.GROK_BUILD_API_KEY = "test-key";
   const profile = loadDefaultProfile({ configPath, port });
   const store = new TokenStore(dir);
-  const { plain } = store.create("default", "opensky", "12m");
+  const { plain } = store.create("default", "client", "12m");
   return { dir, profile, store, token: plain };
 }
 
@@ -73,12 +73,12 @@ async function post(
   return { status: res.status, text: await res.text() };
 }
 
-const desktopTools = [
+const screenTools = [
   {
     type: "function",
     function: {
-      name: "desktop",
-      description: "Control the desktop",
+      name: "screen",
+      description: "Control the screen",
       parameters: { type: "object", properties: { steps: { type: "array" } } },
     },
   },
@@ -185,7 +185,7 @@ describe("content log via HTTP", () => {
     const { profile, store, token } = tempProfile(port, { logContent: logFile });
     expect(profile.logContentPath).toBe(path.resolve(logFile));
     const raw = JSON.stringify({
-      tool: "desktop",
+      tool: "screen",
       arguments: { steps: [{ action: "click", coordinate: [500, 500], effect: "left" }] },
     });
     const prompts: string[] = [];
@@ -206,7 +206,7 @@ describe("content log via HTTP", () => {
             ],
           },
         ],
-        tools: desktopTools,
+        tools: screenTools,
       });
       expect(r.status).toBe(200);
     } finally {
@@ -222,8 +222,8 @@ describe("content log via HTTP", () => {
     expect(rec?.tools).toEqual([
       {
         type: "function",
-        name: "desktop",
-        description: "Control the desktop",
+        name: "screen",
+        description: "Control the screen",
         parameters: { type: "object", properties: { steps: { type: "array" } } },
       },
     ]);
@@ -251,13 +251,13 @@ describe("content log via HTTP", () => {
       calls++;
       return calls === 1
         ? "not json at all"
-        : JSON.stringify({ text: "desktop tool is not available" });
+        : JSON.stringify({ text: "screen tool is not available" });
     });
     const handle = await createHttpServer({ profile, adapter, tokenStore: store });
     try {
       const r = await post(port, token, {
         messages: [{ role: "user", content: "do it" }],
-        tools: desktopTools,
+        tools: screenTools,
       });
       expect(r.status).toBe(200);
     } finally {
@@ -273,7 +273,7 @@ describe("content log via HTTP", () => {
     expect(String(attempts[1]?.sdkPrompt)).toContain("Previous response failed validation");
     expect(rec?.result).toMatchObject({
       kind: "text",
-      content: "desktop tool is not available",
+      content: "screen tool is not available",
     });
   });
 

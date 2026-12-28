@@ -239,4 +239,28 @@ describe("Bugbot regression", () => {
       await handle.close();
     }
   });
+
+  it("does not emit a recovered tool call after text envelope content was streamed", async () => {
+    const port = nextPort(49_300);
+    const { profile, store, token } = tempProfile(port);
+    const mixed = [
+      JSON.stringify({ text: "Checking the screen." }),
+      JSON.stringify({ tool: "Read", arguments: { path: "/tmp/a.jpg" } }),
+      JSON.stringify({ tool: "get_weather", arguments: {} }),
+    ].join("\n");
+    const adapter = new MockSdkAdapter({ responder: () => mixed, chunksFor: (text) => [text] });
+    const handle = await createHttpServer({ profile, adapter, tokenStore: store });
+    try {
+      const raw = await streamChat(port, token, {
+        stream: true,
+        messages: [{ role: "user", content: "Hi" }],
+        tools,
+      });
+      expect(contentOf(raw)).toBe("Checking the screen.");
+      expect(raw).not.toContain('"tool_calls"');
+      expect(raw).toContain('"error"');
+    } finally {
+      await handle.close();
+    }
+  });
 });

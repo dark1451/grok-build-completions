@@ -14,11 +14,7 @@ export { readLock, removeLock, writeLock } from "./lifecycle/lock.js";
 export { JsonLogger, redactFields } from "./logger/json-logger.js";
 export { parseDataImageUrl } from "./openai/images.js";
 export { messagesToPrompt } from "./openai/prompt-builder.js";
-export {
-  extractJsonObject,
-  parseModelOutput,
-  validateToolArguments,
-} from "./openai/tool-emulator.js";
+export { extractJsonObject, parseModelOutput } from "./openai/tool-emulator.js";
 export {
   getDataDir,
   getDefaultConfigPath,
