@@ -104,7 +104,13 @@ export function coerceToSchema(value: unknown, schema: unknown): unknown {
           re = undefined;
         }
         if (re?.test(k)) {
+          const before = coerced;
           coerced = coerceToSchema(coerced, sub);
+          // A later schema may decode a JSON string an earlier one left alone;
+          // revisit the earlier schemas so nested fields get normalized too.
+          if (coerced !== before && Object.hasOwn(props, k)) {
+            coerced = coerceToSchema(coerced, props[k]);
+          }
         }
       }
       Object.defineProperty(out, k, {
