@@ -547,7 +547,9 @@ export function validateResponsesRequest(body: ResponsesCreateRequest): Normaliz
         ? JSON.stringify({ tools: effectiveTools, toolChoice, parallelToolCalls })
         : "",
     hadTools: effectiveTools.length > 0,
-    responseFormatSignature: responseFormat ? JSON.stringify(responseFormat) : "",
+    responseFormatSignature: responseFormat
+      ? JSON.stringify({ format: responseFormat, hasTools: effectiveTools.length > 0 })
+      : "",
   };
   const promptText = buildTurnPrompt(
     builtInput.text,
@@ -844,6 +846,7 @@ export class ResponsesHandler {
     session: SdkSession | null;
     continuedFromId: string | null;
     effectiveModelId: string;
+    requestedModel: string;
     prevState: SessionPromptState | null;
   }> {
     if (norm.previousResponseId) {
@@ -859,9 +862,10 @@ export class ResponsesHandler {
             "model",
           );
         }
+        const requestedModel = body.model ?? acq.entry.requestedModel;
         if (body.model === undefined) {
           try {
-            this.assertModelNameAllowed(sessionModelId);
+            this.assertModelNameAllowed(requestedModel);
           } catch (err) {
             this.store.releaseContinuation(norm.previousResponseId, false);
             throw err;
@@ -871,6 +875,7 @@ export class ResponsesHandler {
           session: acq.session,
           continuedFromId: norm.previousResponseId,
           effectiveModelId: sessionModelId,
+          requestedModel,
           prevState: acq.entry.sessionState,
         };
       }
@@ -910,6 +915,7 @@ export class ResponsesHandler {
         session,
         continuedFromId: null,
         effectiveModelId: resolvedModelId,
+        requestedModel: body.model ?? this.profile.model,
         prevState: null,
       };
     }
@@ -917,6 +923,7 @@ export class ResponsesHandler {
       session: null,
       continuedFromId: null,
       effectiveModelId: resolvedModelId,
+      requestedModel: body.model ?? this.profile.model,
       prevState: null,
     };
   }
@@ -1021,6 +1028,7 @@ export class ResponsesHandler {
       const maxAttempts = this.profile.maxRepairRetries + 1;
 
       for (let attempt = 0; attempt < maxAttempts; attempt++) {
+        options.signal.throwIfAborted();
         if (session) {
           sessionTurnSent = true;
         }
@@ -1053,7 +1061,7 @@ export class ResponsesHandler {
               continue;
             }
             textOut = checked.text;
-          } else {
+          } else if (textOut.trimStart().startsWith("{")) {
             const plainParsed = parseModelOutput(textOut, []);
             if ("kind" in plainParsed && plainParsed.kind === "text") {
               textOut = plainParsed.text;
@@ -1076,6 +1084,7 @@ export class ResponsesHandler {
             session,
             continuedFromId,
             modelId,
+            resolved.requestedModel,
             tokenId,
             norm.sessionState,
             norm.store,
@@ -1139,6 +1148,7 @@ export class ResponsesHandler {
             session,
             continuedFromId,
             modelId,
+            resolved.requestedModel,
             tokenId,
             norm.sessionState,
             norm.store,
@@ -1162,6 +1172,7 @@ export class ResponsesHandler {
           session,
           continuedFromId,
           modelId,
+          resolved.requestedModel,
           tokenId,
           norm.sessionState,
           norm.store,
@@ -1290,6 +1301,7 @@ export class ResponsesHandler {
           });
         };
 
+        options.signal.throwIfAborted();
         if (session) {
           sessionTurnSent = true;
         }
@@ -1389,6 +1401,7 @@ export class ResponsesHandler {
             session,
             continuedFromId,
             modelId,
+            resolved.requestedModel,
             tokenId,
             norm.sessionState,
             norm.store,
@@ -1534,6 +1547,7 @@ export class ResponsesHandler {
           session,
           continuedFromId,
           modelId,
+          resolved.requestedModel,
           tokenId,
           norm.sessionState,
           norm.store,
@@ -1610,6 +1624,7 @@ export class ResponsesHandler {
     session: SdkSession | null,
     continuedFromId: string | null,
     modelId: string,
+    requestedModel: string,
     ownerTokenId: string,
     sessionState: SessionPromptState,
     shouldStore: boolean,
@@ -1618,7 +1633,7 @@ export class ResponsesHandler {
       if (continuedFromId) {
         this.store.releaseContinuation(continuedFromId, true);
       }
-      await this.store.save(response, session, modelId, ownerTokenId, sessionState);
+      await this.store.save(response, session, modelId, requestedModel, ownerTokenId, sessionState);
     } else {
       if (continuedFromId) {
         this.store.releaseContinuation(continuedFromId, true);

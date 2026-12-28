@@ -61,6 +61,7 @@ export interface StoredResponseEntry {
   busy: boolean;
   lastAccessedAt: number;
   modelId: string;
+  requestedModel: string;
   ownerTokenId: string;
   sessionState: SessionPromptState;
 }
@@ -173,6 +174,7 @@ export class ResponseSessionStore {
     response: OpenAIResponseObject,
     session: SdkSession | null,
     modelId: string,
+    requestedModel: string,
     ownerTokenId: string,
     sessionState: SessionPromptState,
   ): Promise<void> {
@@ -196,6 +198,7 @@ export class ResponseSessionStore {
       busy: false,
       lastAccessedAt: now,
       modelId,
+      requestedModel,
       ownerTokenId,
       sessionState,
     });
