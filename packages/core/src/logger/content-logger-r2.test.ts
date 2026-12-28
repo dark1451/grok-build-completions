@@ -96,10 +96,57 @@ describe("bugbot round 2 redaction", () => {
     expect(out).toContain('"keep": "visible"');
     expect(out).toContain("suffix");
   });
-
-  it("redacts a short final chunk of a space-wrapped data URL", () => {
-    const out = redactString(`"data:image/png;base64,${B64} abc" next`);
-    expect(out).not.toContain("abc");
+  it("keeps short words after a space following an unpadded data URL", () => {
+    const out = redactString(`"data:image/png;base64,${B64} ab cd" next`);
+    expect(out).toContain(" ab cd");
     expect(out).toContain("next");
+  });
+
+  it("redacts escaped secret values that contain escaped quotes", () => {
+    const bs = String.fromCharCode(92);
+    const q1 = bs + '"'; // escaped delimiter at level 1
+    const innerQuote = bs + bs + bs + '"'; // a quote inside the level-1 value
+    const prompt =
+      '(tool_calls) [{"arguments":"{' +
+      q1 +
+      "password" +
+      q1 +
+      ":" +
+      q1 +
+      "ab" +
+      innerQuote +
+      "cdSECRET" +
+      q1 +
+      "," +
+      q1 +
+      "ok" +
+      q1 +
+      ':1}"}]';
+    expect(prompt).toContain("ab" + bs + bs + bs + '"cdSECRET');
+    const out = redactString(prompt);
+    expect(out).not.toContain("cdSECRET");
+    expect(out).toContain(q1 + "ok" + q1 + ":1");
+    const plain = 'x {"password": "ab' + bs + '"cdPLAIN", "ok": 2} y';
+    const o2 = redactString(plain);
+    expect(o2).not.toContain("cdPLAIN");
+    expect(o2).toContain('"ok": 2');
+  });
+
+  it("does not redact token count fields", () => {
+    const out = JSON.stringify(
+      sanitizeForContentLog({
+        max_tokens: 100,
+        usage: { prompt_tokens: 7, total_tokens: 9 },
+        refresh_token: "r9",
+      }),
+    );
+    expect(out).toContain('"max_tokens":100');
+    expect(out).toContain('"prompt_tokens":7');
+    expect(out).toContain('"total_tokens":9');
+    expect(out).not.toContain("r9");
+    expect(redactString('schema {"max_tokens": 55, "api_token": "t55"}')).toContain(
+      '"max_tokens": 55',
+    );
+    expect(redactString('schema {"max_tokens": 55, "api_token": "t55"}')).not.toContain("t55");
   });
 });

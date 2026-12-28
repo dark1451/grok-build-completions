@@ -114,8 +114,10 @@ export function resolveContentLogPath(
 const SECRET_NAMES =
   "(?:authorization|proxy-authorization|api[-_]?key|x-api-key|access[-_]?token|token|secret|password|cookie|set-cookie)";
 // Also compound names such as refresh_token, client_secret, private_key, accessToken.
+// Plural "*_tokens" names (max_tokens, prompt_tokens, total_tokens) are counts, not secrets.
+const TOKEN_COUNT_KEY = /tokens$/i;
 const SECRET_KEY = new RegExp(
-  `^(?:${SECRET_NAMES}|.*(?:token|secret|passw(?:or)?d|api[-_]?key|private[-_]?key|credential)s?)$`,
+  `^(?:${SECRET_NAMES}|.*(?:token|secret|passw(?:or)?d|api[-_]?key|private[-_]?key|credential))$`,
   "i",
 );
 
@@ -133,6 +135,28 @@ const BS = String.fromCharCode(92);
  */
 function closesString(backslashes: number, delimiterBackslashes: number): boolean {
   return backslashes >= delimiterBackslashes && (backslashes - delimiterBackslashes) % 2 === 0;
+}
+
+function isSecretKey(name: string): boolean {
+  return SECRET_KEY.test(name) && !TOKEN_COUNT_KEY.test(name);
+}
+
+/** True when the quote at quoteIndex is followed by a JSON value terminator. */
+function followedByValueEnd(s: string, quoteIndex: number): boolean {
+  let i = quoteIndex + 1;
+  while (s[i] === " " || s[i] === "\t") {
+    i++;
+  }
+  const ch = s[i];
+  return (
+    ch === undefined ||
+    ch === "," ||
+    ch === "}" ||
+    ch === "]" ||
+    ch === "\n" ||
+    ch === "\r" ||
+    ch === BS
+  );
 }
 
 function skipBackslashes(s: string, i: number): number {
@@ -206,7 +230,7 @@ function redactEmbeddedSecrets(value: string): string {
     }
     const name = value.slice(nameStart, k);
     const afterName = skipBackslashes(value, k);
-    if (!SECRET_KEY.test(name) || value[afterName] !== '"') {
+    if (!isSecretKey(name) || value[afterName] !== '"') {
       out += value.slice(i, q + 1);
       i = q + 1;
       continue;
@@ -244,7 +268,7 @@ function redactEmbeddedSecrets(value: string): string {
       if (value[e] === BS) {
         const next = skipBackslashes(value, e);
         if (value[next] === '"') {
-          if (closesString(next - e, valueQuote - c)) {
+          if (closesString(next - e, valueQuote - c) && followedByValueEnd(value, next)) {
             close = e;
             break;
           }
@@ -254,7 +278,7 @@ function redactEmbeddedSecrets(value: string): string {
         e = next + 1;
         continue;
       }
-      if (value[e] === '"' && valueQuote === c) {
+      if (value[e] === '"' && valueQuote === c && followedByValueEnd(value, e)) {
         close = e;
         break;
       }
@@ -361,14 +385,7 @@ function scanBase64Payload(value: string, from: number): number {
       k++;
     }
     const nextLen = k - j;
-    const after = value[k];
-    const tailAtBoundary = after === undefined || /["',}\])\s]/.test(after);
-    if (
-      nextLen === 0 ||
-      (!gap.newline &&
-        nextLen < WRAPPED_BASE64_MIN &&
-        !(tailAtBoundary && i - from >= WRAPPED_BASE64_MIN))
-    ) {
+    if (nextLen === 0 || (!gap.newline && nextLen < WRAPPED_BASE64_MIN)) {
       return i;
     }
     i = k;
@@ -418,7 +435,7 @@ export function sanitizeForContentLog(value: unknown, depth = 0): unknown {
   const obj = value as Record<string, unknown>;
   const out: Record<string, unknown> = {};
   for (const [key, v] of Object.entries(obj)) {
-    if (SECRET_KEY.test(key)) {
+    if (isSecretKey(key)) {
       out[key] = "[REDACTED]";
       continue;
     }
