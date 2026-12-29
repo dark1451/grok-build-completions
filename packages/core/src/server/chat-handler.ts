@@ -719,6 +719,7 @@ export class ChatHandler {
     if (!store || !this.adapter.createSession) {
       throw new Error("Pinned session store or adapter session support unavailable");
     }
+    const epoch = store.currentEpoch(tokenId);
     const session: SdkSession = await this.adapter.createSession({
       modelId,
       modelParams,
@@ -734,6 +735,7 @@ export class ChatHandler {
       modelParamsKey: modelParamsSignature(modelParams),
       lastActiveAt: Date.now(),
       inUse: true,
+      epoch,
       state: createInitialPinnedState(),
     };
     store.touch(entry);
@@ -772,6 +774,11 @@ export class ChatHandler {
             ...options,
             signal: turnTimeout.signal,
           });
+        } catch (err) {
+          if (turnTimeout.isTimedOut()) {
+            throw new ServerError(504, "api_error", "Request timed out");
+          }
+          throw err;
         } finally {
           turnTimeout.cleanup();
         }
@@ -1127,7 +1134,7 @@ export class ChatHandler {
     } finally {
       if (turn) {
         turn.entry.inUse = false;
-        if (!turnSucceeded) {
+        if (!turnSucceeded || store.isResetRequested(tokenId, turn.entry)) {
           await store.invalidate(tokenId);
         }
       }
@@ -1812,7 +1819,7 @@ export class ChatHandler {
     } finally {
       if (turn) {
         turn.entry.inUse = false;
-        if (!turnSucceeded) {
+        if (!turnSucceeded || store.isResetRequested(tokenId, turn.entry)) {
           await store.invalidate(tokenId);
         }
       }

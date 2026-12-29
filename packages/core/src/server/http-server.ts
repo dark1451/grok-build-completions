@@ -178,6 +178,7 @@ export async function createHttpServer(options: CreateServerOptions): Promise<Ht
             profile,
             tokenStore,
             responseStore,
+            pinnedStore,
             log,
             requestId,
           });
@@ -568,6 +569,7 @@ async function handleResponseDelete(
     profile: ResolvedProfile;
     tokenStore: TokenStore;
     responseStore: ResponseSessionStore;
+    pinnedStore: PinnedSessionStore;
     log: JsonLogger;
     requestId: string;
   },
@@ -578,6 +580,9 @@ async function handleResponseDelete(
     return;
   }
   const deleted = await ctx.responseStore.delete(responseId, auth.tokenId);
+  if (deleted) {
+    ctx.pinnedStore.clearResponseId(auth.tokenId, responseId);
+  }
   if (auth.tokenId !== "override") {
     ctx.tokenStore.touchLastUsed(auth.tokenId);
   }

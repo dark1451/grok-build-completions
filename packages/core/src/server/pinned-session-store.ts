@@ -23,7 +23,8 @@ export interface PinnedSessionState {
   seenAssistantTurns: RecordedAssistantTurn[];
   issuedToolCallIds: Set<string>;
   deliveredToolCallIds: Set<string>;
-  responseIds: Set<string>;
+  latestResponseId: string | null;
+  latestResponseRequestedModel: string | null;
   lastSystemPrompt: string | null;
   lastToolsSignature: string | null;
   lastResponseFormatSignature: string | null;
@@ -37,6 +38,8 @@ export interface PinnedSessionEntry {
   modelParamsKey: string;
   lastActiveAt: number;
   inUse: boolean;
+  resetRequested?: boolean;
+  epoch?: number;
   state: PinnedSessionState;
 }
 
@@ -56,7 +59,8 @@ export function createInitialPinnedState(init?: {
     seenAssistantTurns: [],
     issuedToolCallIds: new Set<string>(),
     deliveredToolCallIds: new Set<string>(),
-    responseIds: new Set<string>(),
+    latestResponseId: null,
+    latestResponseRequestedModel: null,
     lastSystemPrompt: init?.systemPrompt ?? null,
     lastToolsSignature: init?.toolsSignature ?? null,
     lastResponseFormatSignature: init?.responseFormatSignature ?? null,
@@ -251,10 +255,23 @@ export function buildPinnedTurnPrompt(params: {
   parallelToolCalls: boolean;
   toolChoice: NormalizedToolChoice;
   responseFormat: NormalizedResponseFormat | null;
+  preserveSystemPromptWhenNull?: boolean;
 }): PinnedTurnPromptResult {
-  const { messages, state, effectiveTools, parallelToolCalls, toolChoice, responseFormat } = params;
+  const {
+    messages,
+    state,
+    effectiveTools,
+    parallelToolCalls,
+    toolChoice,
+    responseFormat,
+    preserveSystemPromptWhenNull,
+  } = params;
   const { deltaMessages, newToolCallIds } = extractDeltaMessages(messages, state);
-  const systemPrompt = extractSystemPrompt(messages);
+  const extractedSystem = extractSystemPrompt(messages);
+  const systemPrompt =
+    preserveSystemPromptWhenNull && extractedSystem === null
+      ? state.lastSystemPrompt
+      : extractedSystem;
   const toolsSignature = effectiveTools.length > 0 ? JSON.stringify(effectiveTools) : null;
   const responseFormatSignature = responseFormat ? JSON.stringify(responseFormat) : null;
 
@@ -363,6 +380,8 @@ export class PinnedSessionStore {
   private readonly now: () => number;
   private readonly entries = new Map<string, PinnedSessionEntry>();
   private readonly queues = new Map<string, Promise<void>>();
+  private globalResetEpoch = 0;
+  private readonly tokenResetEpochs = new Map<string, number>();
   private readonly sweepTimer: ReturnType<typeof setInterval> | null;
 
   constructor(options?: PinnedSessionStoreOptions) {
@@ -418,7 +437,7 @@ export class PinnedSessionStore {
     if (!entry) {
       return undefined;
     }
-    if (this.now() - entry.lastActiveAt > this.ttlMs) {
+    if (this.isResetRequested(tokenId, entry) || this.now() - entry.lastActiveAt > this.ttlMs) {
       this.entries.delete(tokenId);
       await entry.session.dispose().catch(() => undefined);
       return undefined;
@@ -426,7 +445,21 @@ export class PinnedSessionStore {
     return entry;
   }
 
+  currentEpoch(tokenId: string): number {
+    return Math.max(this.globalResetEpoch, this.tokenResetEpochs.get(tokenId) ?? 0);
+  }
+
+  isResetRequested(tokenId: string, entry: PinnedSessionEntry): boolean {
+    if (entry.resetRequested) {
+      return true;
+    }
+    return (entry.epoch ?? 0) < this.currentEpoch(tokenId);
+  }
+
   async set(tokenId: string, entry: PinnedSessionEntry): Promise<void> {
+    if (entry.epoch === undefined) {
+      entry.epoch = this.currentEpoch(tokenId);
+    }
     const existing = this.entries.get(tokenId);
     this.entries.set(tokenId, entry);
     if (existing && existing.session !== entry.session) {
@@ -448,37 +481,55 @@ export class PinnedSessionStore {
     return this.entries.has(tokenId) || this.queues.has(tokenId);
   }
 
-  ownsResponseId(tokenId: string, responseId: string): boolean {
+  ownsLatestResponseId(tokenId: string, responseId: string): boolean {
     const entry = this.entries.get(tokenId);
     if (!entry) {
       return false;
     }
-    if (this.now() - entry.lastActiveAt > this.ttlMs) {
+    if (this.isResetRequested(tokenId, entry) || this.now() - entry.lastActiveAt > this.ttlMs) {
       return false;
     }
-    return entry.state.responseIds.has(responseId);
+    return entry.state.latestResponseId === responseId;
+  }
+
+  clearResponseId(tokenId: string, responseId: string): void {
+    const entry = this.entries.get(tokenId);
+    if (entry && entry.state.latestResponseId === responseId) {
+      entry.state.latestResponseId = null;
+      entry.state.latestResponseRequestedModel = null;
+    }
   }
 
   async reset(tokenId?: string): Promise<number> {
     if (tokenId !== undefined) {
-      const controller = new AbortController();
-      const removed = await this.runSerialized(tokenId, controller.signal, () =>
-        this.invalidate(tokenId),
-      );
-      return removed ? 1 : 0;
+      this.tokenResetEpochs.set(tokenId, this.currentEpoch(tokenId) + 1);
+      const entry = this.entries.get(tokenId);
+      if (!entry) {
+        return 0;
+      }
+      if (entry.inUse) {
+        entry.resetRequested = true;
+        return 1;
+      }
+      this.entries.delete(tokenId);
+      await entry.session.dispose().catch(() => undefined);
+      return 1;
     }
-    const ids = new Set<string>([...this.entries.keys(), ...this.queues.keys()]);
+    this.globalResetEpoch++;
     let count = 0;
-    for (const id of ids) {
-      const controller = new AbortController();
-      const removed = await this.runSerialized(id, controller.signal, () => this.invalidate(id));
-      if (removed) {
-        count++;
+    const toDispose: PinnedSessionEntry[] = [];
+    for (const [id, entry] of this.entries) {
+      count++;
+      if (entry.inUse) {
+        entry.resetRequested = true;
+      } else {
+        this.entries.delete(id);
+        toDispose.push(entry);
       }
     }
+    await Promise.all(toDispose.map((e) => e.session.dispose().catch(() => undefined)));
     return count;
   }
-
   async sweepExpired(): Promise<number> {
     const now = this.now();
     const expired: PinnedSessionEntry[] = [];
@@ -539,8 +590,9 @@ function waitForPromiseOrAbort(promise: Promise<void>, signal: AbortSignal): Pro
 export function createTurnTimeoutSignal(
   clientSignal: AbortSignal,
   timeoutMs: number,
-): { signal: AbortSignal; cleanup: () => void } {
+): { signal: AbortSignal; isTimedOut: () => boolean; cleanup: () => void } {
   const controller = new AbortController();
+  let timedOut = false;
   const onClientAbort = (): void => {
     controller.abort(clientSignal.reason);
   };
@@ -550,10 +602,12 @@ export function createTurnTimeoutSignal(
     clientSignal.addEventListener("abort", onClientAbort, { once: true });
   }
   const timer = setTimeout(() => {
+    timedOut = true;
     controller.abort(new DOMException("Turn timed out", "TimeoutError"));
   }, timeoutMs);
   return {
     signal: controller.signal,
+    isTimedOut: () => timedOut,
     cleanup: () => {
       clearTimeout(timer);
       clientSignal.removeEventListener("abort", onClientAbort);

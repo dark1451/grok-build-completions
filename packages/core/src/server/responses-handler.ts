@@ -1103,6 +1103,8 @@ export class ResponsesHandler {
   ): Promise<{
     entry: PinnedSessionEntry;
     isReused: boolean;
+    effectiveModelId: string;
+    requestedModel: string;
     prompt: string;
     images: ParsedImage[];
     newToolCallIds: string[];
@@ -1114,6 +1116,73 @@ export class ResponsesHandler {
     const paramsKey = modelParamsSignature(modelParams);
     const messages = responsesInputToMessages(body.input, norm.instructions);
     const existing = await store.getActive(tokenId);
+
+    if (norm.previousResponseId) {
+      if (!existing || existing.state.latestResponseId !== norm.previousResponseId) {
+        const storedResp = await this.store.getResponse(norm.previousResponseId, tokenId);
+        if (storedResp) {
+          throw new ServerError(
+            400,
+            "invalid_request_error",
+            "Previous response '" +
+              norm.previousResponseId +
+              "' has already been superseded by a newer response",
+            "previous_response_id",
+          );
+        }
+        throw new ServerError(
+          404,
+          "invalid_request_error",
+          "Previous response '" + norm.previousResponseId + "' not found",
+          "previous_response_id",
+          "previous_response_not_found",
+        );
+      }
+      if (
+        body.model !== undefined &&
+        (modelId !== existing.modelId || paramsKey !== existing.modelParamsKey)
+      ) {
+        throw new ServerError(
+          400,
+          "invalid_request_error",
+          "Cannot change model when continuing a response (session uses '" +
+            existing.modelId +
+            "', requested '" +
+            modelId +
+            "')",
+          "model",
+        );
+      }
+      const requestedModel =
+        body.model ?? existing.state.latestResponseRequestedModel ?? existing.modelId;
+      if (body.model === undefined) {
+        this.assertModelNameAllowed(requestedModel);
+      }
+      existing.inUse = true;
+      store.touch(existing);
+      const turn = buildPinnedTurnPrompt({
+        messages,
+        state: existing.state,
+        effectiveTools: norm.effectiveTools,
+        parallelToolCalls: norm.parallelToolCalls,
+        toolChoice: norm.toolChoice,
+        responseFormat: norm.responseFormat,
+        preserveSystemPromptWhenNull: true,
+      });
+      return {
+        entry: existing,
+        isReused: true,
+        effectiveModelId: existing.modelId,
+        requestedModel,
+        prompt: turn.text,
+        images: turn.images,
+        newToolCallIds: turn.newToolCallIds,
+        systemPrompt: turn.systemPrompt,
+        toolsSignature: turn.toolsSignature,
+        responseFormatSignature: turn.responseFormatSignature,
+      };
+    }
+
     if (existing && existing.modelId === modelId && existing.modelParamsKey === paramsKey) {
       existing.inUse = true;
       store.touch(existing);
@@ -1128,6 +1197,8 @@ export class ResponsesHandler {
       return {
         entry: existing,
         isReused: true,
+        effectiveModelId: modelId,
+        requestedModel: body.model ?? this.profile.model,
         prompt: turn.text,
         images: turn.images,
         newToolCallIds: turn.newToolCallIds,
@@ -1143,7 +1214,6 @@ export class ResponsesHandler {
 
     return this.createFreshPinnedResponsesTurn(body, norm, tokenId, modelId, modelParams, signal);
   }
-
   private async createFreshPinnedResponsesTurn(
     body: ResponsesCreateRequest,
     norm: NormalizedResponsesRequest,
@@ -1154,6 +1224,8 @@ export class ResponsesHandler {
   ): Promise<{
     entry: PinnedSessionEntry;
     isReused: boolean;
+    effectiveModelId: string;
+    requestedModel: string;
     prompt: string;
     images: ParsedImage[];
     newToolCallIds: string[];
@@ -1162,6 +1234,7 @@ export class ResponsesHandler {
     responseFormatSignature: string | null;
   }> {
     const store = this.pinnedStore!;
+    const epoch = store.currentEpoch(tokenId);
     const session = await this.adapter.createSession!({
       modelId,
       modelParams,
@@ -1187,6 +1260,7 @@ export class ResponsesHandler {
       modelParamsKey: modelParamsSignature(modelParams),
       lastActiveAt: Date.now(),
       inUse: true,
+      epoch,
       state: createInitialPinnedState(),
     };
     store.touch(entry);
@@ -1194,6 +1268,8 @@ export class ResponsesHandler {
     return {
       entry,
       isReused: false,
+      effectiveModelId: modelId,
+      requestedModel: body.model ?? this.profile.model,
       prompt,
       images: norm.images,
       newToolCallIds: collectToolResultIds(messages),
@@ -1223,7 +1299,7 @@ export class ResponsesHandler {
       this.pinnedStore &&
       this.adapter.createSession &&
       (!norm.previousResponseId ||
-        this.pinnedStore.ownsResponseId(tokenId, norm.previousResponseId));
+        this.pinnedStore.ownsLatestResponseId(tokenId, norm.previousResponseId));
     if (shouldUsePinned) {
       return this.pinnedStore!.runSerialized(tokenId, options.signal, async () => {
         const turnTimeout = createTurnTimeoutSignal(options.signal, this.profile.requestTimeoutMs);
@@ -1237,10 +1313,36 @@ export class ResponsesHandler {
             { ...options, signal: turnTimeout.signal },
             true,
           );
+        } catch (err) {
+          if (turnTimeout.isTimedOut()) {
+            throw new ServerError(504, "api_error", "Request timed out");
+          }
+          throw err;
         } finally {
           turnTimeout.cleanup();
         }
       });
+    }
+    if (options.pinSession) {
+      const turnTimeout = createTurnTimeoutSignal(options.signal, this.profile.requestTimeoutMs);
+      try {
+        return await this.handleCore(
+          body,
+          norm,
+          resolvedModelId,
+          modelParams,
+          tokenId,
+          { ...options, signal: turnTimeout.signal },
+          false,
+        );
+      } catch (err) {
+        if (turnTimeout.isTimedOut()) {
+          throw new ServerError(504, "api_error", "Request timed out");
+        }
+        throw err;
+      } finally {
+        turnTimeout.cleanup();
+      }
     }
     return this.handleCore(body, norm, resolvedModelId, modelParams, tokenId, options, false);
   }
@@ -1282,8 +1384,8 @@ export class ResponsesHandler {
           options.signal,
         );
         session = pinnedTurn.entry.session;
-        modelId = resolvedModelId;
-        requestedModel = body.model ?? this.profile.model;
+        modelId = pinnedTurn.effectiveModelId;
+        requestedModel = pinnedTurn.requestedModel;
         initialPrompt = pinnedTurn.prompt;
         attemptImages = pinnedTurn.images;
       } else {
@@ -1340,7 +1442,13 @@ export class ResponsesHandler {
             signal: options.signal,
           });
         } catch (err) {
-          if (pinnedTurn && pinnedTurn.isReused && !didPinnedFallback && !options.signal.aborted) {
+          if (
+            pinnedTurn &&
+            pinnedTurn.isReused &&
+            !norm.previousResponseId &&
+            !didPinnedFallback &&
+            !options.signal.aborted
+          ) {
             didPinnedFallback = true;
             this.log.warn("pinned session failed on /v1/responses; falling back to fresh session", {
               requestId: options.requestId,
@@ -1514,7 +1622,7 @@ export class ResponsesHandler {
     } finally {
       if (pinnedTurn) {
         pinnedTurn.entry.inUse = false;
-        if (!transferred) {
+        if (!transferred || this.pinnedStore!.isResetRequested(tokenId, pinnedTurn.entry)) {
           await this.pinnedStore!.invalidate(tokenId);
         }
       } else if (!transferred) {
@@ -1545,7 +1653,7 @@ export class ResponsesHandler {
       this.pinnedStore &&
       this.adapter.createSession &&
       (!norm.previousResponseId ||
-        this.pinnedStore.ownsResponseId(tokenId, norm.previousResponseId));
+        this.pinnedStore.ownsLatestResponseId(tokenId, norm.previousResponseId));
     if (shouldUsePinned) {
       await this.pinnedStore!.runSerialized(tokenId, options.signal, async () => {
         const turnTimeout = createTurnTimeoutSignal(options.signal, this.profile.requestTimeoutMs);
@@ -1564,6 +1672,24 @@ export class ResponsesHandler {
           turnTimeout.cleanup();
         }
       });
+      return;
+    }
+    if (options.pinSession) {
+      const turnTimeout = createTurnTimeoutSignal(options.signal, this.profile.requestTimeoutMs);
+      try {
+        await this.handleStreamCore(
+          body,
+          norm,
+          resolvedModelId,
+          modelParams,
+          tokenId,
+          { ...options, signal: turnTimeout.signal },
+          res,
+          false,
+        );
+      } finally {
+        turnTimeout.cleanup();
+      }
       return;
     }
     await this.handleStreamCore(
@@ -1618,8 +1744,8 @@ export class ResponsesHandler {
           options.signal,
         );
         session = pinnedTurn.entry.session;
-        modelId = resolvedModelId;
-        requestedModel = body.model ?? this.profile.model;
+        modelId = pinnedTurn.effectiveModelId;
+        requestedModel = pinnedTurn.requestedModel;
         initialPrompt = pinnedTurn.prompt;
         attemptImages = pinnedTurn.images;
       } else {
@@ -1769,6 +1895,7 @@ export class ResponsesHandler {
           if (
             pinnedTurn &&
             pinnedTurn.isReused &&
+            !norm.previousResponseId &&
             !didPinnedFallback &&
             !msgStarted &&
             !options.signal.aborted
@@ -2030,7 +2157,7 @@ export class ResponsesHandler {
     } finally {
       if (pinnedTurn) {
         pinnedTurn.entry.inUse = false;
-        if (!transferred) {
+        if (!transferred || this.pinnedStore!.isResetRequested(tokenId, pinnedTurn.entry)) {
           await this.pinnedStore!.invalidate(tokenId);
         }
       } else if (!transferred) {
@@ -2096,8 +2223,12 @@ export class ResponsesHandler {
         hadTools,
       });
       if (shouldStore) {
-        pinnedTurn.entry.state.responseIds.add(response.id);
+        pinnedTurn.entry.state.latestResponseId = response.id;
+        pinnedTurn.entry.state.latestResponseRequestedModel = requestedModel;
         await this.store.save(response, null, modelId, requestedModel, ownerTokenId, sessionState);
+      } else {
+        pinnedTurn.entry.state.latestResponseId = null;
+        pinnedTurn.entry.state.latestResponseRequestedModel = null;
       }
       this.pinnedStore.touch(pinnedTurn.entry);
       return;
