@@ -29,6 +29,8 @@ export interface PinnedSessionState {
   lastToolsSignature: string | null;
   lastResponseFormatSignature: string | null;
   hadTools: boolean;
+  lastEffectiveTools: ToolDefinition[];
+  lastResponseFormat: NormalizedResponseFormat | null;
 }
 
 export interface PinnedSessionEntry {
@@ -65,6 +67,8 @@ export function createInitialPinnedState(init?: {
     lastToolsSignature: init?.toolsSignature ?? null,
     lastResponseFormatSignature: init?.responseFormatSignature ?? null,
     hadTools: init?.hadTools ?? false,
+    lastEffectiveTools: [],
+    lastResponseFormat: null,
   };
 }
 
@@ -342,6 +346,8 @@ export function recordPinnedTurnSuccess(
     toolsSignature: string | null;
     responseFormatSignature: string | null;
     hadTools: boolean;
+    effectiveTools?: ToolDefinition[];
+    responseFormat?: NormalizedResponseFormat | null;
   },
 ): void {
   for (const id of update.deliveredToolCallIds) {
@@ -361,6 +367,12 @@ export function recordPinnedTurnSuccess(
   state.lastToolsSignature = update.toolsSignature;
   state.lastResponseFormatSignature = update.responseFormatSignature;
   state.hadTools = update.hadTools;
+  if (update.effectiveTools !== undefined) {
+    state.lastEffectiveTools = update.effectiveTools;
+  }
+  if (update.responseFormat !== undefined) {
+    state.lastResponseFormat = update.responseFormat;
+  }
 }
 
 export function modelParamsSignature(modelParams: Record<string, unknown> | undefined): string {

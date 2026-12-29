@@ -1158,6 +1158,12 @@ export class ResponsesHandler {
       if (body.model === undefined) {
         this.assertModelNameAllowed(requestedModel);
       }
+      if (body.tools === undefined && existing.state.lastEffectiveTools.length > 0) {
+        norm.effectiveTools = existing.state.lastEffectiveTools;
+      }
+      if (body.text === undefined && existing.state.lastResponseFormat !== null) {
+        norm.responseFormat = existing.state.lastResponseFormat;
+      }
       existing.inUse = true;
       store.touch(existing);
       const turn = buildPinnedTurnPrompt({
@@ -1520,7 +1526,8 @@ export class ResponsesHandler {
             norm.sessionState,
             norm.store,
             pinnedTurn,
-            norm.effectiveTools.length > 0,
+            norm.effectiveTools,
+            norm.responseFormat,
           );
           transferred = true;
           this.log.info("responses create", {
@@ -1586,7 +1593,8 @@ export class ResponsesHandler {
             norm.sessionState,
             norm.store,
             pinnedTurn,
-            norm.effectiveTools.length > 0,
+            norm.effectiveTools,
+            norm.responseFormat,
           );
           transferred = true;
           return resp;
@@ -1612,7 +1620,8 @@ export class ResponsesHandler {
           norm.sessionState,
           norm.store,
           pinnedTurn,
-          norm.effectiveTools.length > 0,
+          norm.effectiveTools,
+          norm.responseFormat,
         );
         transferred = true;
         return resp;
@@ -1977,7 +1986,8 @@ export class ResponsesHandler {
             norm.sessionState,
             norm.store,
             pinnedTurn,
-            norm.effectiveTools.length > 0,
+            norm.effectiveTools,
+            norm.responseFormat,
           );
           transferred = true;
           writer.emit(isIncomplete ? "response.incomplete" : "response.completed", {
@@ -2125,7 +2135,8 @@ export class ResponsesHandler {
           norm.sessionState,
           norm.store,
           pinnedTurn,
-          norm.effectiveTools.length > 0,
+          norm.effectiveTools,
+          norm.responseFormat,
         );
         transferred = true;
         writer.emit("response.completed", { response: finalResp });
@@ -2209,7 +2220,8 @@ export class ResponsesHandler {
     sessionState: SessionPromptState,
     shouldStore: boolean,
     pinnedTurn: Awaited<ReturnType<ResponsesHandler["preparePinnedResponsesTurn"]>> | null,
-    hadTools: boolean,
+    effectiveTools: ToolDefinition[],
+    responseFormat: NormalizedResponseFormat | null,
   ): Promise<void> {
     if (pinnedTurn && this.pinnedStore) {
       const outcome = extractResponseOutcome(response);
@@ -2220,7 +2232,9 @@ export class ResponsesHandler {
         systemPrompt: pinnedTurn.systemPrompt,
         toolsSignature: pinnedTurn.toolsSignature,
         responseFormatSignature: pinnedTurn.responseFormatSignature,
-        hadTools,
+        hadTools: effectiveTools.length > 0,
+        effectiveTools,
+        responseFormat,
       });
       if (shouldStore) {
         pinnedTurn.entry.state.latestResponseId = response.id;
