@@ -241,7 +241,7 @@ pnpm pack:smoke   # tarball 글로벌 설치 후 gbc --help / --version
 버전은 **`apps/cli/package.json`의 `version`** 만 올립니다. main에 머지되면 CI가 통과한 뒤 [`.github/workflows/publish-npm.yml`](.github/workflows/publish-npm.yml)이 실행되며, **해당 버전이 npm에 아직 없을 때만** 게시합니다. 버전을 올리지 않은 머지는 npm에 영향이 없습니다.
 
 1. `apps/cli/package.json`에서 semver 버전을 올립니다 (현재 0.x)
-2. PR 머지 → `main` push → **CI** (lint, typecheck, Windows/macOS 테스트, build, pack 검사) 성공
+2. PR 머지 → `main` push → **CI** (lint, typecheck, Windows 테스트, build, pack 검사) 성공
 3. **Publish npm** 워크플로가 같은 커밋에 대해 pack 스모크(`pack:smoke`) 후 `npm-publish` 환경 승인을 거쳐 게시
 4. 성공 시 `v<version>` 태그와 GitHub Release 생성
 
