@@ -1158,9 +1158,6 @@ export class ResponsesHandler {
       if (body.model === undefined) {
         this.assertModelNameAllowed(requestedModel);
       }
-      if (body.tools === undefined && existing.state.lastEffectiveTools.length > 0) {
-        norm.effectiveTools = existing.state.lastEffectiveTools;
-      }
       if (body.text === undefined && existing.state.lastResponseFormat !== null) {
         norm.responseFormat = existing.state.lastResponseFormat;
       }
@@ -1285,12 +1282,51 @@ export class ResponsesHandler {
     };
   }
 
+  private withInheritedPinnedTools(
+    body: ResponsesCreateRequest,
+    tokenId: string,
+    pinSession: boolean | undefined,
+  ): ResponsesCreateRequest {
+    if (
+      !pinSession ||
+      !this.pinnedStore ||
+      body.tools !== undefined ||
+      typeof body.previous_response_id !== "string" ||
+      !body.previous_response_id
+    ) {
+      return body;
+    }
+    const inherited = this.pinnedStore.getInheritedTools(tokenId, body.previous_response_id);
+    if (!inherited || inherited.length === 0) {
+      return body;
+    }
+    return {
+      ...body,
+      tools: inherited.flatMap((t) =>
+        t.function
+          ? [
+              {
+                type: "function",
+                name: t.function.name,
+                ...(t.function.description !== undefined
+                  ? { description: t.function.description }
+                  : {}),
+                ...(t.function.parameters !== undefined
+                  ? { parameters: t.function.parameters }
+                  : {}),
+              },
+            ]
+          : [],
+      ),
+    };
+  }
   async handle(
     body: ResponsesCreateRequest,
     options: { requestId: string; signal: AbortSignal; tokenId?: string; pinSession?: boolean },
   ): Promise<OpenAIResponseObject> {
     const tokenId = options.tokenId ?? "default";
-    const norm = validateResponsesRequest(body);
+    const effectiveBody = this.withInheritedPinnedTools(body, tokenId, options.pinSession);
+    const norm = validateResponsesRequest(effectiveBody);
     if (body.model !== undefined || !norm.previousResponseId) {
       this.assertModelNameAllowed(body.model ?? this.profile.model);
     }
@@ -1647,7 +1683,8 @@ export class ResponsesHandler {
     res: ServerResponse,
   ): Promise<void> {
     const tokenId = options.tokenId ?? "default";
-    const norm = validateResponsesRequest(body);
+    const effectiveBody = this.withInheritedPinnedTools(body, tokenId, options.pinSession);
+    const norm = validateResponsesRequest(effectiveBody);
     if (body.model !== undefined || !norm.previousResponseId) {
       this.assertModelNameAllowed(body.model ?? this.profile.model);
     }

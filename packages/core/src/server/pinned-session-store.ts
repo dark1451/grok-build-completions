@@ -504,6 +504,21 @@ export class PinnedSessionStore {
     return entry.state.latestResponseId === responseId;
   }
 
+  getInheritedTools(tokenId: string, responseId: string): ToolDefinition[] | undefined {
+    const entry = this.entries.get(tokenId);
+    if (
+      !entry ||
+      this.isResetRequested(tokenId, entry) ||
+      this.now() - entry.lastActiveAt > this.ttlMs
+    ) {
+      return undefined;
+    }
+    if (entry.state.latestResponseId !== responseId) {
+      return undefined;
+    }
+    return entry.state.lastEffectiveTools.length > 0 ? entry.state.lastEffectiveTools : undefined;
+  }
+
   clearResponseId(tokenId: string, responseId: string): void {
     const entry = this.entries.get(tokenId);
     if (entry && entry.state.latestResponseId === responseId) {
