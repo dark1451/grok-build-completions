@@ -1562,7 +1562,8 @@ export class ResponsesHandler {
             norm.sessionState,
             norm.store,
             pinnedTurn,
-            norm.effectiveTools,
+            norm.tools,
+            norm.effectiveTools.length > 0,
             norm.responseFormat,
           );
           transferred = true;
@@ -1629,7 +1630,8 @@ export class ResponsesHandler {
             norm.sessionState,
             norm.store,
             pinnedTurn,
-            norm.effectiveTools,
+            norm.tools,
+            norm.effectiveTools.length > 0,
             norm.responseFormat,
           );
           transferred = true;
@@ -1656,7 +1658,8 @@ export class ResponsesHandler {
           norm.sessionState,
           norm.store,
           pinnedTurn,
-          norm.effectiveTools,
+          norm.tools,
+          norm.effectiveTools.length > 0,
           norm.responseFormat,
         );
         transferred = true;
@@ -2023,7 +2026,8 @@ export class ResponsesHandler {
             norm.sessionState,
             norm.store,
             pinnedTurn,
-            norm.effectiveTools,
+            norm.tools,
+            norm.effectiveTools.length > 0,
             norm.responseFormat,
           );
           transferred = true;
@@ -2172,7 +2176,8 @@ export class ResponsesHandler {
           norm.sessionState,
           norm.store,
           pinnedTurn,
-          norm.effectiveTools,
+          norm.tools,
+          norm.effectiveTools.length > 0,
           norm.responseFormat,
         );
         transferred = true;
@@ -2257,7 +2262,8 @@ export class ResponsesHandler {
     sessionState: SessionPromptState,
     shouldStore: boolean,
     pinnedTurn: Awaited<ReturnType<ResponsesHandler["preparePinnedResponsesTurn"]>> | null,
-    effectiveTools: ToolDefinition[],
+    declaredTools: ToolDefinition[],
+    hadTools: boolean,
     responseFormat: NormalizedResponseFormat | null,
   ): Promise<void> {
     if (pinnedTurn && this.pinnedStore) {
@@ -2269,8 +2275,8 @@ export class ResponsesHandler {
         systemPrompt: pinnedTurn.systemPrompt,
         toolsSignature: pinnedTurn.toolsSignature,
         responseFormatSignature: pinnedTurn.responseFormatSignature,
-        hadTools: effectiveTools.length > 0,
-        effectiveTools,
+        hadTools,
+        effectiveTools: declaredTools,
         responseFormat,
       });
       if (shouldStore) {
