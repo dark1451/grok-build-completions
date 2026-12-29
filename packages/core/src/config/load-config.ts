@@ -27,6 +27,7 @@ const profileSchema = z
     maxRepairRetries: z.number().int().min(0).optional(),
     maxConcurrent: z.number().int().positive().optional(),
     poolSize: z.number().int().min(0).optional(),
+    pinnedSessionTtlMs: z.number().int().positive().optional(),
     tokenDefaultExpiry: z.enum(["3m", "6m", "12m", "never"]).optional(),
     stateDir: z.string().optional(),
     allowedModels: z.array(z.string().min(1)).optional(),
