@@ -112,7 +112,7 @@ function connectHostFor(bindHost: string): string {
 export async function requestSessionReset(
   stateDir: string,
   tokenId?: string,
-  timeoutMs = 5_000,
+  timeoutMs = 90_000,
 ): Promise<SessionResetResponse> {
   const info = readAdminControl(stateDir);
   if (!info || !isProcessAlive(info.pid)) {

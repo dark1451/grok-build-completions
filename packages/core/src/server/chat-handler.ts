@@ -43,6 +43,7 @@ import {
   buildPinnedTurnPrompt,
   collectToolResultIds,
   createInitialPinnedState,
+  createTurnTimeoutSignal,
   extractSystemPrompt,
   modelParamsSignature,
   type PinnedSessionEntry,
@@ -764,9 +765,17 @@ export class ChatHandler {
 
     if (options.pinSession && this.pinnedStore && this.adapter.createSession) {
       const tokenId = options.tokenId ?? "default";
-      return this.pinnedStore.runSerialized(tokenId, options.signal, () =>
-        this.handlePinned(body, norm, modelId, modelParams, tokenId, options),
-      );
+      return this.pinnedStore.runSerialized(tokenId, options.signal, async () => {
+        const turnTimeout = createTurnTimeoutSignal(options.signal, this.profile.requestTimeoutMs);
+        try {
+          return await this.handlePinned(body, norm, modelId, modelParams, tokenId, {
+            ...options,
+            signal: turnTimeout.signal,
+          });
+        } finally {
+          turnTimeout.cleanup();
+        }
+      });
     }
 
     const built = this.buildInitialPrompt(body, norm);
@@ -1148,9 +1157,22 @@ export class ChatHandler {
 
     if (options.pinSession && this.pinnedStore && this.adapter.createSession) {
       const tokenId = options.tokenId ?? "default";
-      await this.pinnedStore.runSerialized(tokenId, options.signal, () =>
-        this.handleStreamPinned(body, norm, modelId, modelParams, tokenId, options, res),
-      );
+      await this.pinnedStore.runSerialized(tokenId, options.signal, async () => {
+        const turnTimeout = createTurnTimeoutSignal(options.signal, this.profile.requestTimeoutMs);
+        try {
+          await this.handleStreamPinned(
+            body,
+            norm,
+            modelId,
+            modelParams,
+            tokenId,
+            { ...options, signal: turnTimeout.signal },
+            res,
+          );
+        } finally {
+          turnTimeout.cleanup();
+        }
+      });
       return;
     }
 

@@ -23,6 +23,7 @@ export interface PinnedSessionState {
   seenAssistantTurns: RecordedAssistantTurn[];
   issuedToolCallIds: Set<string>;
   deliveredToolCallIds: Set<string>;
+  responseIds: Set<string>;
   lastSystemPrompt: string | null;
   lastToolsSignature: string | null;
   lastResponseFormatSignature: string | null;
@@ -55,6 +56,7 @@ export function createInitialPinnedState(init?: {
     seenAssistantTurns: [],
     issuedToolCallIds: new Set<string>(),
     deliveredToolCallIds: new Set<string>(),
+    responseIds: new Set<string>(),
     lastSystemPrompt: init?.systemPrompt ?? null,
     lastToolsSignature: init?.toolsSignature ?? null,
     lastResponseFormatSignature: init?.responseFormatSignature ?? null,
@@ -188,6 +190,25 @@ export function extractDeltaMessages(
 
   const deltaMessages: ChatMessage[] = [];
   const newToolCallIds: string[] = [];
+  const collectedToolIds = new Set<string>();
+
+  // Capture any unseen tool outputs for issued tool calls that appear before the anchor
+  // (for example, interleaved function_call / function_call_output items).
+  for (let i = 0; i <= anchorIdx; i++) {
+    const msg = messages[i];
+    if (
+      msg.role === "tool" &&
+      typeof msg.tool_call_id === "string" &&
+      msg.tool_call_id.length > 0 &&
+      state.issuedToolCallIds.has(msg.tool_call_id) &&
+      !state.deliveredToolCallIds.has(msg.tool_call_id) &&
+      !collectedToolIds.has(msg.tool_call_id)
+    ) {
+      collectedToolIds.add(msg.tool_call_id);
+      newToolCallIds.push(msg.tool_call_id);
+      deltaMessages.push(msg);
+    }
+  }
 
   for (let i = anchorIdx + 1; i < messages.length; i++) {
     const msg = messages[i];
@@ -199,30 +220,16 @@ export function extractDeltaMessages(
       typeof msg.tool_call_id === "string" &&
       msg.tool_call_id.length > 0
     ) {
-      if (state.deliveredToolCallIds.has(msg.tool_call_id)) {
+      if (
+        state.deliveredToolCallIds.has(msg.tool_call_id) ||
+        collectedToolIds.has(msg.tool_call_id)
+      ) {
         continue;
       }
+      collectedToolIds.add(msg.tool_call_id);
       newToolCallIds.push(msg.tool_call_id);
     }
     deltaMessages.push(msg);
-  }
-
-  if (deltaMessages.length === 0) {
-    for (let i = messages.length - 1; i >= 0; i--) {
-      const msg = messages[i];
-      if (msg.role !== "system" && msg.role !== "developer") {
-        deltaMessages.push(msg);
-        if (
-          msg.role === "tool" &&
-          typeof msg.tool_call_id === "string" &&
-          msg.tool_call_id.length > 0 &&
-          !state.deliveredToolCallIds.has(msg.tool_call_id)
-        ) {
-          newToolCallIds.push(msg.tool_call_id);
-        }
-        break;
-      }
-    }
   }
 
   return { deltaMessages, newToolCallIds };
@@ -297,8 +304,9 @@ export function buildPinnedTurnPrompt(params: {
     );
   }
 
+  const finalText = sections.join("\n\n").trim() || "[USER]\nContinue.";
   return {
-    text: sections.join("\n\n").trim(),
+    text: finalText,
     images: built.images,
     newToolCallIds,
     systemPrompt,
@@ -436,6 +444,21 @@ export class PinnedSessionStore {
     return true;
   }
 
+  has(tokenId: string): boolean {
+    return this.entries.has(tokenId) || this.queues.has(tokenId);
+  }
+
+  ownsResponseId(tokenId: string, responseId: string): boolean {
+    const entry = this.entries.get(tokenId);
+    if (!entry) {
+      return false;
+    }
+    if (this.now() - entry.lastActiveAt > this.ttlMs) {
+      return false;
+    }
+    return entry.state.responseIds.has(responseId);
+  }
+
   async reset(tokenId?: string): Promise<number> {
     if (tokenId !== undefined) {
       const controller = new AbortController();
@@ -444,7 +467,7 @@ export class PinnedSessionStore {
       );
       return removed ? 1 : 0;
     }
-    const ids = [...this.entries.keys()];
+    const ids = new Set<string>([...this.entries.keys(), ...this.queues.keys()]);
     let count = 0;
     for (const id of ids) {
       const controller = new AbortController();
@@ -507,4 +530,33 @@ function waitForPromiseOrAbort(promise: Promise<void>, signal: AbortSignal): Pro
       },
     );
   });
+}
+
+/**
+ * Creates a per-turn AbortController linked to the client disconnect signal
+ * plus a fresh requestTimeoutMs timer started only once the turn leaves the queue.
+ */
+export function createTurnTimeoutSignal(
+  clientSignal: AbortSignal,
+  timeoutMs: number,
+): { signal: AbortSignal; cleanup: () => void } {
+  const controller = new AbortController();
+  const onClientAbort = (): void => {
+    controller.abort(clientSignal.reason);
+  };
+  if (clientSignal.aborted) {
+    controller.abort(clientSignal.reason);
+  } else {
+    clientSignal.addEventListener("abort", onClientAbort, { once: true });
+  }
+  const timer = setTimeout(() => {
+    controller.abort(new DOMException("Turn timed out", "TimeoutError"));
+  }, timeoutMs);
+  return {
+    signal: controller.signal,
+    cleanup: () => {
+      clearTimeout(timer);
+      clientSignal.removeEventListener("abort", onClientAbort);
+    },
+  };
 }

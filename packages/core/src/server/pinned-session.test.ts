@@ -217,6 +217,72 @@ describe("extractDeltaMessages", () => {
     );
     expect(resSummarized.deltaMessages).toEqual([{ role: "user", content: "Now do task 3" }]);
   });
+
+  it("does not resend already-seen assistant or tool messages when delta is empty", () => {
+    const state = createInitialPinnedState();
+    recordPinnedTurnSuccess(state, {
+      assistantText: null,
+      issuedToolCallIds: ["call_1"],
+      deliveredToolCallIds: ["call_1"],
+      systemPrompt: "Sys",
+      toolsSignature: null,
+      responseFormatSignature: null,
+      hadTools: true,
+    });
+
+    const { deltaMessages } = extractDeltaMessages(
+      [
+        { role: "system", content: "Sys" },
+        {
+          role: "assistant",
+          content: null,
+          tool_calls: [
+            { id: "call_1", type: "function", function: { name: "f", arguments: "{}" } },
+          ],
+        },
+        { role: "tool", tool_call_id: "call_1", content: "already-sent" },
+      ],
+      state,
+    );
+    expect(deltaMessages).toEqual([]);
+  });
+
+  it("captures unseen interleaved tool outputs appearing before the latest matching assistant call", () => {
+    const state = createInitialPinnedState();
+    recordPinnedTurnSuccess(state, {
+      assistantText: null,
+      issuedToolCallIds: ["call_a", "call_b"],
+      deliveredToolCallIds: [],
+      systemPrompt: "Sys",
+      toolsSignature: null,
+      responseFormatSignature: null,
+      hadTools: true,
+    });
+
+    const { deltaMessages, newToolCallIds } = extractDeltaMessages(
+      [
+        {
+          role: "assistant",
+          content: null,
+          tool_calls: [
+            { id: "call_a", type: "function", function: { name: "f", arguments: "{}" } },
+          ],
+        },
+        { role: "tool", tool_call_id: "call_a", content: "out-a" },
+        {
+          role: "assistant",
+          content: null,
+          tool_calls: [
+            { id: "call_b", type: "function", function: { name: "g", arguments: "{}" } },
+          ],
+        },
+        { role: "tool", tool_call_id: "call_b", content: "out-b" },
+      ],
+      state,
+    );
+    expect(newToolCallIds).toEqual(["call_a", "call_b"]);
+    expect(deltaMessages.map((m) => m.content)).toEqual(["out-a", "out-b"]);
+  });
 });
 
 describe("pinned sessions over HTTP", () => {
@@ -758,5 +824,52 @@ describe("pinned sessions over HTTP", () => {
     expect(resetRes.status).toBe(200);
     expect(resetRes.json).toEqual({ reset: 1, tokenId: env.pinned.record.id });
     expect(adapter.sessions[0].disposed).toBe(true);
+  });
+});
+
+describe("pinned sessions /v1/responses streaming and previous_response_id", () => {
+  it("keeps pinned session alive on streaming /v1/responses (store: true and store: false) and allows previous_response_id continuation", async () => {
+    const adapter = new MockSdkAdapter({
+      responder: (req) => (req.prompt.includes("follow-up") ? "followed" : "initial"),
+    });
+    const env = createTestEnv({ adapter });
+    const srv = await createHttpServer({
+      profile: env.profile,
+      adapter,
+      tokenStore: env.tokenStore,
+    });
+    servers.push(srv);
+
+    // Streaming with store: false must NOT dispose the pinned session
+    const rStreamNoStore = await postJson(
+      srv.port,
+      "/v1/responses",
+      { model: "grok-4.7", input: "hello", stream: true, store: false },
+      { Authorization: `Bearer ${env.pinned.plain}` },
+    );
+    expect(rStreamNoStore.status).toBe(200);
+    expect(adapter.sessions.length).toBe(1);
+    expect(adapter.sessions[0].disposed).toBe(false);
+
+    // Non-streaming with store: true returns a response id that can be continued via previous_response_id
+    const r1 = await postJson(
+      srv.port,
+      "/v1/responses",
+      { model: "grok-4.7", input: "start", store: true },
+      { Authorization: `Bearer ${env.pinned.plain}` },
+    );
+    expect(r1.status).toBe(200);
+    const respId = (r1.json as { id: string }).id;
+    expect(respId).toBeTruthy();
+
+    const r2 = await postJson(
+      srv.port,
+      "/v1/responses",
+      { model: "grok-4.7", previous_response_id: respId, input: "follow-up" },
+      { Authorization: `Bearer ${env.pinned.plain}` },
+    );
+    expect(r2.status).toBe(200);
+    expect(adapter.sessions.length).toBe(1);
+    expect(adapter.sessions[0].turns.length).toBe(3);
   });
 });

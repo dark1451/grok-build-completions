@@ -401,8 +401,8 @@ async function handleChat(
     sendJson(res, 401, auth.body);
     return;
   }
-  if (!auth.pinSession) {
-    await ctx.pinnedStore.invalidate(auth.tokenId);
+  if (!auth.pinSession && ctx.pinnedStore.has(auth.tokenId)) {
+    await ctx.pinnedStore.reset(auth.tokenId);
   }
 
   const parsed = await parseJsonObjectBody(req, res);
@@ -416,7 +416,10 @@ async function handleChat(
   }
 
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), ctx.profile.requestTimeoutMs);
+  // For pinned requests, the per-turn timeout starts once the request leaves the per-token queue.
+  const timeout = auth.pinSession
+    ? null
+    : setTimeout(() => controller.abort(), ctx.profile.requestTimeoutMs);
   const abortRequest = (): void => controller.abort();
   req.on("close", abortRequest);
   req.on("aborted", abortRequest);
@@ -449,7 +452,9 @@ async function handleChat(
   } catch (err) {
     handleStreamOrJsonError(res, err, controller, ctx.log, ctx.requestId);
   } finally {
-    clearTimeout(timeout);
+    if (timeout !== null) {
+      clearTimeout(timeout);
+    }
   }
 }
 
@@ -470,8 +475,8 @@ async function handleResponsesCreate(
     sendJson(res, 401, auth.body);
     return;
   }
-  if (!auth.pinSession) {
-    await ctx.pinnedStore.invalidate(auth.tokenId);
+  if (!auth.pinSession && ctx.pinnedStore.has(auth.tokenId)) {
+    await ctx.pinnedStore.reset(auth.tokenId);
   }
 
   const parsed = await parseJsonObjectBody(req, res);
@@ -481,7 +486,10 @@ async function handleResponsesCreate(
   const body = parsed as unknown as ResponsesCreateRequest;
 
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), ctx.profile.requestTimeoutMs);
+  // For pinned requests, the per-turn timeout starts once the request leaves the per-token queue.
+  const timeout = auth.pinSession
+    ? null
+    : setTimeout(() => controller.abort(), ctx.profile.requestTimeoutMs);
   const abortRequest = (): void => controller.abort();
   req.on("close", abortRequest);
   req.on("aborted", abortRequest);
@@ -514,7 +522,9 @@ async function handleResponsesCreate(
   } catch (err) {
     handleStreamOrJsonError(res, err, controller, ctx.log, ctx.requestId);
   } finally {
-    clearTimeout(timeout);
+    if (timeout !== null) {
+      clearTimeout(timeout);
+    }
   }
 }
 
@@ -620,7 +630,7 @@ function handleStreamOrJsonError(
     sendJson(res, err.status, openAIError(err.message, err.type, err.code, err.param));
     return;
   }
-  if (controller.signal.aborted) {
+  if (controller.signal.aborted || (err instanceof Error && err.name === "TimeoutError")) {
     sendJson(res, 504, HTTP.timeout("Request timed out").body);
     return;
   }

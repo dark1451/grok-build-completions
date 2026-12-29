@@ -202,7 +202,11 @@ async function main(): Promise<void> {
         process.exit(1);
       }
       if (!updated.pinSession) {
-        await requestSessionReset(profile.stateDir, id).catch(() => undefined);
+        await requestSessionReset(
+          profile.stateDir,
+          id,
+          Math.max(profile.requestTimeoutMs + 5_000, 10_000),
+        ).catch(() => undefined);
       }
       console.log(`Updated token ${updated.id}: pin-session=${updated.pinSession ? "on" : "off"}`);
     });
@@ -246,7 +250,11 @@ async function main(): Promise<void> {
         console.error("Token not found");
         process.exit(1);
       }
-      await requestSessionReset(profile.stateDir, id).catch(() => undefined);
+      await requestSessionReset(
+        profile.stateDir,
+        id,
+        Math.max(profile.requestTimeoutMs + 5_000, 10_000),
+      ).catch(() => undefined);
       console.log("Revoked", id);
     });
 
@@ -273,7 +281,11 @@ async function main(): Promise<void> {
         process.exit(1);
       }
       try {
-        const res = await requestSessionReset(profile.stateDir, tokenId);
+        const res = await requestSessionReset(
+          profile.stateDir,
+          tokenId,
+          Math.max(profile.requestTimeoutMs + 5_000, 10_000),
+        );
         if (!res.serverRunning) {
           console.log("No running gbc server found; pinned sessions clear when the server stops.");
           return;

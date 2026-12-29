@@ -39,6 +39,7 @@ import {
   buildPinnedTurnPrompt,
   collectToolResultIds,
   createInitialPinnedState,
+  createTurnTimeoutSignal,
   extractSystemPrompt,
   modelParamsSignature,
   type PinnedSessionEntry,
@@ -852,22 +853,26 @@ function responsesInputToMessages(input: unknown, instructions: string | null): 
       continue;
     }
     if (item.type === "function_call") {
-      messages.push({
-        role: "assistant",
-        content: null,
-        tool_calls: [
-          {
-            id:
-              typeof item.call_id === "string"
-                ? item.call_id
-                : typeof item.id === "string"
-                  ? item.id
-                  : "",
-            type: "function",
-            function: { name: item.name, arguments: item.arguments },
-          },
-        ],
-      });
+      const tc = {
+        id:
+          typeof item.call_id === "string"
+            ? item.call_id
+            : typeof item.id === "string"
+              ? item.id
+              : "",
+        type: "function",
+        function: { name: item.name, arguments: item.arguments },
+      };
+      const prev = messages[messages.length - 1];
+      if (prev && prev.role === "assistant" && Array.isArray(prev.tool_calls)) {
+        (prev.tool_calls as unknown[]).push(tc);
+      } else {
+        messages.push({
+          role: "assistant",
+          content: null,
+          tool_calls: [tc],
+        });
+      }
       continue;
     }
     const role = typeof item.role === "string" ? item.role : "user";
@@ -1213,15 +1218,29 @@ export class ResponsesHandler {
       this.profile.modelMap,
     );
 
-    if (
-      !norm.previousResponseId &&
+    const shouldUsePinned =
       options.pinSession &&
       this.pinnedStore &&
-      this.adapter.createSession
-    ) {
-      return this.pinnedStore.runSerialized(tokenId, options.signal, () =>
-        this.handleCore(body, norm, resolvedModelId, modelParams, tokenId, options, true),
-      );
+      this.adapter.createSession &&
+      (!norm.previousResponseId ||
+        this.pinnedStore.ownsResponseId(tokenId, norm.previousResponseId));
+    if (shouldUsePinned) {
+      return this.pinnedStore!.runSerialized(tokenId, options.signal, async () => {
+        const turnTimeout = createTurnTimeoutSignal(options.signal, this.profile.requestTimeoutMs);
+        try {
+          return await this.handleCore(
+            body,
+            norm,
+            resolvedModelId,
+            modelParams,
+            tokenId,
+            { ...options, signal: turnTimeout.signal },
+            true,
+          );
+        } finally {
+          turnTimeout.cleanup();
+        }
+      });
     }
     return this.handleCore(body, norm, resolvedModelId, modelParams, tokenId, options, false);
   }
@@ -1521,24 +1540,30 @@ export class ResponsesHandler {
       this.profile.modelMap,
     );
 
-    if (
-      !norm.previousResponseId &&
+    const shouldUsePinned =
       options.pinSession &&
       this.pinnedStore &&
-      this.adapter.createSession
-    ) {
-      await this.pinnedStore.runSerialized(tokenId, options.signal, () =>
-        this.handleStreamCore(
-          body,
-          norm,
-          resolvedModelId,
-          modelParams,
-          tokenId,
-          options,
-          res,
-          true,
-        ),
-      );
+      this.adapter.createSession &&
+      (!norm.previousResponseId ||
+        this.pinnedStore.ownsResponseId(tokenId, norm.previousResponseId));
+    if (shouldUsePinned) {
+      await this.pinnedStore!.runSerialized(tokenId, options.signal, async () => {
+        const turnTimeout = createTurnTimeoutSignal(options.signal, this.profile.requestTimeoutMs);
+        try {
+          await this.handleStreamCore(
+            body,
+            norm,
+            resolvedModelId,
+            modelParams,
+            tokenId,
+            { ...options, signal: turnTimeout.signal },
+            res,
+            true,
+          );
+        } finally {
+          turnTimeout.cleanup();
+        }
+      });
       return;
     }
     await this.handleStreamCore(
@@ -1815,7 +1840,7 @@ export class ResponsesHandler {
             lastUsage,
             isIncomplete,
           );
-          await this.commitSession(
+          await this.commitMaybePinnedSession(
             finalResp,
             session,
             continuedFromId,
@@ -1824,6 +1849,8 @@ export class ResponsesHandler {
             tokenId,
             norm.sessionState,
             norm.store,
+            pinnedTurn,
+            norm.effectiveTools.length > 0,
           );
           transferred = true;
           writer.emit(isIncomplete ? "response.incomplete" : "response.completed", {
@@ -1961,7 +1988,7 @@ export class ResponsesHandler {
           lastUsage,
           false,
         );
-        await this.commitSession(
+        await this.commitMaybePinnedSession(
           finalResp,
           session,
           continuedFromId,
@@ -1970,6 +1997,8 @@ export class ResponsesHandler {
           tokenId,
           norm.sessionState,
           norm.store,
+          pinnedTurn,
+          norm.effectiveTools.length > 0,
         );
         transferred = true;
         writer.emit("response.completed", { response: finalResp });
@@ -2066,10 +2095,11 @@ export class ResponsesHandler {
         responseFormatSignature: pinnedTurn.responseFormatSignature,
         hadTools,
       });
-      this.pinnedStore.touch(pinnedTurn.entry);
       if (shouldStore) {
+        pinnedTurn.entry.state.responseIds.add(response.id);
         await this.store.save(response, null, modelId, requestedModel, ownerTokenId, sessionState);
       }
+      this.pinnedStore.touch(pinnedTurn.entry);
       return;
     }
     await this.commitSession(
