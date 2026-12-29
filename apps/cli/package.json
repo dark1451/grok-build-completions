@@ -1,6 +1,6 @@
 {
   "name": "grok-build-completions",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "OpenAI-compatible local proxy for Grok Build (@cursor/sdk)",
   "type": "module",
   "license": "MIT",
