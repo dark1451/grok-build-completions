@@ -1,7 +1,12 @@
 import crypto from "node:crypto";
 import type { ServerResponse } from "node:http";
 import { scanToolEnvelope } from "../adapter/json-text-stream.js";
-import type { CompletionResult, SdkAdapter, TokenUsageSummary } from "../adapter/types.js";
+import type {
+  CompletionResult,
+  SdkAdapter,
+  SdkSession,
+  TokenUsageSummary,
+} from "../adapter/types.js";
 import { resolveModelId } from "../adapter/types.js";
 import { isModelAllowed, modelNotAllowedMessage } from "../config/model-allowlist.js";
 import type { ContentLogger } from "../logger/content-logger.js";
@@ -34,6 +39,16 @@ import {
 import { type OpenAIChatUsage, toOpenAIChatUsage } from "../openai/usage.js";
 import type { ResolvedProfile } from "../types/profile.js";
 import { ConcurrencyLimiter } from "./concurrency.js";
+import {
+  buildPinnedTurnPrompt,
+  collectToolResultIds,
+  createInitialPinnedState,
+  extractSystemPrompt,
+  modelParamsSignature,
+  type PinnedSessionEntry,
+  type PinnedSessionStore,
+  recordPinnedTurnSuccess,
+} from "./pinned-session-store.js";
 import { SseStreamWriter, SYSTEM_FINGERPRINT } from "./sse.js";
 
 export interface ChatCompletionRequest {
@@ -551,6 +566,24 @@ function normalizeToolChoice(raw: unknown, tools: ToolDefinition[]): NormalizedT
   );
 }
 
+export interface ChatHandleOptions {
+  requestId: string;
+  signal: AbortSignal;
+  tokenId?: string;
+  pinSession?: boolean;
+}
+
+interface PreparedPinnedTurn {
+  entry: PinnedSessionEntry;
+  isReused: boolean;
+  prompt: string;
+  images: ReturnType<typeof messagesToPrompt>["images"];
+  newToolCallIds: string[];
+  systemPrompt: string | null;
+  toolsSignature: string | null;
+  responseFormatSignature: string | null;
+}
+
 export class ChatHandler {
   private readonly limiter: ConcurrencyLimiter;
 
@@ -578,6 +611,7 @@ export class ChatHandler {
     private readonly log: JsonLogger,
     private readonly contentLog: ContentLogger | null = null,
     limiter?: ConcurrencyLimiter,
+    private readonly pinnedStore: PinnedSessionStore | null = null,
   ) {
     this.limiter = limiter ?? new ConcurrencyLimiter(profile.maxConcurrent);
   }
@@ -628,9 +662,96 @@ export class ChatHandler {
     });
   }
 
+  private async preparePinnedTurn(
+    body: ChatCompletionRequest,
+    norm: NormalizedChatOptions,
+    tokenId: string,
+    modelId: string,
+    modelParams: Record<string, unknown> | undefined,
+    signal: AbortSignal,
+  ): Promise<PreparedPinnedTurn> {
+    const store = this.pinnedStore;
+    if (!store || !this.adapter.createSession) {
+      throw new Error("Pinned session store or adapter session support unavailable");
+    }
+    const paramsKey = modelParamsSignature(modelParams);
+    const existing = await store.getActive(tokenId);
+    if (existing && existing.modelId === modelId && existing.modelParamsKey === paramsKey) {
+      existing.inUse = true;
+      store.touch(existing);
+      const turn = buildPinnedTurnPrompt({
+        messages: body.messages,
+        state: existing.state,
+        effectiveTools: norm.effectiveTools,
+        parallelToolCalls: norm.parallelToolCalls,
+        toolChoice: norm.toolChoice,
+        responseFormat: norm.responseFormat,
+      });
+      return {
+        entry: existing,
+        isReused: true,
+        prompt: turn.text,
+        images: turn.images,
+        newToolCallIds: turn.newToolCallIds,
+        systemPrompt: turn.systemPrompt,
+        toolsSignature: turn.toolsSignature,
+        responseFormatSignature: turn.responseFormatSignature,
+      };
+    }
+
+    if (existing) {
+      await store.invalidate(tokenId);
+    }
+
+    return this.createFreshPinnedTurn(body, norm, tokenId, modelId, modelParams, signal);
+  }
+
+  private async createFreshPinnedTurn(
+    body: ChatCompletionRequest,
+    norm: NormalizedChatOptions,
+    tokenId: string,
+    modelId: string,
+    modelParams: Record<string, unknown> | undefined,
+    signal: AbortSignal,
+  ): Promise<PreparedPinnedTurn> {
+    const store = this.pinnedStore;
+    if (!store || !this.adapter.createSession) {
+      throw new Error("Pinned session store or adapter session support unavailable");
+    }
+    const session: SdkSession = await this.adapter.createSession({
+      modelId,
+      modelParams,
+      cwd: this.profile.stateDir,
+      apiKey: this.apiKey,
+      signal,
+    });
+    const built = this.buildInitialPrompt(body, norm);
+    const entry: PinnedSessionEntry = {
+      tokenId,
+      session,
+      modelId,
+      modelParamsKey: modelParamsSignature(modelParams),
+      lastActiveAt: Date.now(),
+      inUse: true,
+      state: createInitialPinnedState(),
+    };
+    store.touch(entry);
+    await store.set(tokenId, entry);
+    return {
+      entry,
+      isReused: false,
+      prompt: built.text,
+      images: built.images,
+      newToolCallIds: collectToolResultIds(body.messages),
+      systemPrompt: extractSystemPrompt(body.messages),
+      toolsSignature: norm.effectiveTools.length > 0 ? JSON.stringify(norm.effectiveTools) : null,
+      responseFormatSignature: norm.responseFormat ? JSON.stringify(norm.responseFormat) : null,
+    };
+  }
+
   async handle(
     body: ChatCompletionRequest,
-    options: { requestId: string; signal: AbortSignal },
+    options: ChatHandleOptions,
   ): Promise<ChatCompletionJSON> {
     this.assertModelAllowed(body);
     const norm = validateChatRequest(body);
@@ -640,6 +761,14 @@ export class ChatHandler {
       this.profile.model,
       this.profile.modelMap,
     );
+
+    if (options.pinSession && this.pinnedStore && this.adapter.createSession) {
+      const tokenId = options.tokenId ?? "default";
+      return this.pinnedStore.runSerialized(tokenId, options.signal, () =>
+        this.handlePinned(body, norm, modelId, modelParams, tokenId, options),
+      );
+    }
+
     const built = this.buildInitialPrompt(body, norm);
 
     if (!this.limiter.tryAcquire()) {
@@ -767,6 +896,237 @@ export class ChatHandler {
     }
   }
 
+  private async handlePinned(
+    body: ChatCompletionRequest,
+    norm: NormalizedChatOptions,
+    modelId: string,
+    modelParams: Record<string, unknown> | undefined,
+    tokenId: string,
+    options: ChatHandleOptions,
+  ): Promise<ChatCompletionJSON> {
+    if (!this.limiter.tryAcquire()) {
+      throw new ServerError(503, "server_error", "Too many concurrent requests");
+    }
+    const store = this.pinnedStore!;
+    const started = Date.now();
+    const trace = this.startTrace(body, options.requestId, false, modelId, started);
+    let turn: PreparedPinnedTurn | undefined;
+    let turnSucceeded = false;
+
+    try {
+      turn = await this.preparePinnedTurn(
+        body,
+        norm,
+        tokenId,
+        modelId,
+        modelParams,
+        options.signal,
+      );
+      let lastError = "Failed to get valid output";
+      let prompt = turn.prompt;
+      let attemptImages = turn.images;
+      let lastUsage: TokenUsageSummary | undefined;
+      let didFallback = false;
+      const maxAttempts = this.profile.maxRepairRetries + 1;
+
+      for (let attempt = 0; attempt < maxAttempts; attempt++) {
+        trace?.beginAttempt(attempt, prompt, attemptImages);
+        let result: CompletionResult;
+        try {
+          result = await turn.entry.session.complete({
+            prompt,
+            tools: norm.effectiveTools,
+            images: attemptImages,
+            modelId,
+            modelParams,
+            maxOutputTokens: norm.maxOutputTokens,
+            cwd: this.profile.stateDir,
+            apiKey: this.apiKey,
+            signal: options.signal,
+          });
+        } catch (err) {
+          if (turn.isReused && !didFallback && !options.signal.aborted) {
+            didFallback = true;
+            this.log.warn("pinned session failed; falling back to fresh session", {
+              requestId: options.requestId,
+              tokenId,
+              error: err instanceof Error ? err.message : String(err),
+            });
+            turn.entry.inUse = false;
+            await store.invalidate(tokenId);
+            turn = await this.createFreshPinnedTurn(
+              body,
+              norm,
+              tokenId,
+              modelId,
+              modelParams,
+              options.signal,
+            );
+            prompt = turn.prompt;
+            attemptImages = turn.images;
+            attempt = -1;
+            continue;
+          }
+          throw err;
+        }
+
+        lastUsage = result.usage ?? lastUsage;
+        const raw = result.text;
+        trace?.rawOutput(raw);
+
+        if (norm.effectiveTools.length === 0) {
+          if (norm.responseFormat) {
+            const checked = validateResponseFormatOutput(raw, norm.responseFormat);
+            if (!checked.ok) {
+              lastError = checked.error;
+              trace?.attemptError(lastError);
+              prompt = `Previous response failed validation: ${lastError}. ${responseFormatInstructions(norm.responseFormat)}`;
+              attemptImages = [];
+              continue;
+            }
+            const stopped = applyStopSequences(checked.text, norm.stops);
+            const finishReason = stopped.stopped ? "stop" : (result.finishReason ?? "stop");
+            recordPinnedTurnSuccess(turn.entry.state, {
+              assistantText: stopped.text,
+              issuedToolCallIds: [],
+              deliveredToolCallIds: turn.newToolCallIds,
+              systemPrompt: turn.systemPrompt,
+              toolsSignature: turn.toolsSignature,
+              responseFormatSignature: turn.responseFormatSignature,
+              hadTools: false,
+            });
+            store.touch(turn.entry);
+            turnSucceeded = true;
+            trace?.finish({ kind: "text", content: stopped.text, finish_reason: finishReason });
+            return buildCompletion(modelId, stopped.text, null, finishReason, lastUsage);
+          }
+          const parsedPlain = parseModelOutput(raw, []);
+          const baseText =
+            "kind" in parsedPlain && parsedPlain.kind === "text" ? parsedPlain.text : raw;
+          const stopped = applyStopSequences(baseText, norm.stops);
+          const finishReason = stopped.stopped ? "stop" : (result.finishReason ?? "stop");
+          recordPinnedTurnSuccess(turn.entry.state, {
+            assistantText: stopped.text,
+            issuedToolCallIds: [],
+            deliveredToolCallIds: turn.newToolCallIds,
+            systemPrompt: turn.systemPrompt,
+            toolsSignature: turn.toolsSignature,
+            responseFormatSignature: turn.responseFormatSignature,
+            hadTools: false,
+          });
+          store.touch(turn.entry);
+          turnSucceeded = true;
+          this.log.info("chat completion", {
+            requestId: options.requestId,
+            model: modelId,
+            durationMs: Date.now() - started,
+            kind: "text",
+            pinned: true,
+          });
+          trace?.finish({ kind: "text", content: stopped.text, finish_reason: finishReason });
+          return buildCompletion(modelId, stopped.text, null, finishReason, lastUsage);
+        }
+
+        const parsed = enforceToolChoice(
+          parseAttemptOutput(result, norm.effectiveTools, {
+            parallelToolCalls: norm.parallelToolCalls,
+          }),
+          norm.toolChoice,
+        );
+        trace?.parsed(parsed);
+        if ("error" in parsed) {
+          lastError = parsed.error;
+          trace?.attemptError(lastError);
+          prompt = `Previous response failed validation: ${lastError}. Respond with a single valid JSON object matching the required format.`;
+          attemptImages = [];
+          continue;
+        }
+        if (parsed.kind === "text") {
+          let textOut = parsed.text;
+          if (norm.responseFormat) {
+            const checked = validateResponseFormatOutput(textOut, norm.responseFormat);
+            if (!checked.ok) {
+              lastError = checked.error;
+              trace?.attemptError(lastError);
+              prompt = `Previous response failed validation: ${lastError}. ${responseFormatInstructions(norm.responseFormat)}`;
+              attemptImages = [];
+              continue;
+            }
+            textOut = checked.text;
+          }
+          const stopped = applyStopSequences(textOut, norm.stops);
+          const finishReason = stopped.stopped ? "stop" : (result.finishReason ?? "stop");
+          recordPinnedTurnSuccess(turn.entry.state, {
+            assistantText: stopped.text,
+            issuedToolCallIds: [],
+            deliveredToolCallIds: turn.newToolCallIds,
+            systemPrompt: turn.systemPrompt,
+            toolsSignature: turn.toolsSignature,
+            responseFormatSignature: turn.responseFormatSignature,
+            hadTools: true,
+          });
+          store.touch(turn.entry);
+          turnSucceeded = true;
+          this.log.info("chat completion", {
+            requestId: options.requestId,
+            model: modelId,
+            durationMs: Date.now() - started,
+            kind: "text",
+            pinned: true,
+          });
+          trace?.finish({ kind: "text", content: stopped.text, finish_reason: finishReason });
+          return buildCompletion(modelId, stopped.text, null, finishReason, lastUsage);
+        }
+        const items = parsedToolCallItems(parsed) ?? [];
+        const openAICalls = items.map((c) => toOpenAIToolCalls(c.name, c.arguments));
+        recordPinnedTurnSuccess(turn.entry.state, {
+          assistantText: null,
+          issuedToolCallIds: openAICalls.map((c) => c.id),
+          deliveredToolCallIds: turn.newToolCallIds,
+          systemPrompt: turn.systemPrompt,
+          toolsSignature: turn.toolsSignature,
+          responseFormatSignature: turn.responseFormatSignature,
+          hadTools: true,
+        });
+        store.touch(turn.entry);
+        turnSucceeded = true;
+        this.log.info("chat completion", {
+          requestId: options.requestId,
+          model: modelId,
+          durationMs: Date.now() - started,
+          kind: "tool",
+          pinned: true,
+        });
+        trace?.finish({ kind: "tool_calls", tool_calls: openAICalls, finish_reason: "tool_calls" });
+        return buildCompletion(modelId, null, openAICalls, "tool_calls", lastUsage);
+      }
+
+      trace?.finish({ kind: "error", error: lastError });
+      throw new ServerError(502, "api_error", lastError);
+    } catch (err) {
+      if (trace && trace.result === undefined) {
+        trace.finish({
+          kind: "error",
+          error: options.signal.aborted
+            ? "Request aborted"
+            : err instanceof Error
+              ? err.message
+              : String(err),
+        });
+      }
+      throw err;
+    } finally {
+      if (turn) {
+        turn.entry.inUse = false;
+        if (!turnSucceeded) {
+          await store.invalidate(tokenId);
+        }
+      }
+      trace?.write();
+      this.limiter.release();
+    }
+  }
+
   /**
    * Streams OpenAI SSE chunks incrementally as the SDK emits text deltas.
    * For tool-enabled requests, buffers only while the output starts with '{'
@@ -774,7 +1134,7 @@ export class ChatHandler {
    */
   async handleStream(
     body: ChatCompletionRequest,
-    options: { requestId: string; signal: AbortSignal },
+    options: ChatHandleOptions,
     res: ServerResponse,
   ): Promise<void> {
     this.assertModelAllowed(body);
@@ -785,6 +1145,15 @@ export class ChatHandler {
       this.profile.model,
       this.profile.modelMap,
     );
+
+    if (options.pinSession && this.pinnedStore && this.adapter.createSession) {
+      const tokenId = options.tokenId ?? "default";
+      await this.pinnedStore.runSerialized(tokenId, options.signal, () =>
+        this.handleStreamPinned(body, norm, modelId, modelParams, tokenId, options, res),
+      );
+      return;
+    }
+
     const built = this.buildInitialPrompt(body, norm);
 
     if (!this.limiter.tryAcquire()) {
@@ -1040,6 +1409,391 @@ export class ChatHandler {
       }
       throw err;
     } finally {
+      trace?.write();
+      this.limiter.release();
+    }
+  }
+
+  private async handleStreamPinned(
+    body: ChatCompletionRequest,
+    norm: NormalizedChatOptions,
+    modelId: string,
+    modelParams: Record<string, unknown> | undefined,
+    tokenId: string,
+    options: ChatHandleOptions,
+    res: ServerResponse,
+  ): Promise<void> {
+    if (!this.limiter.tryAcquire()) {
+      throw new ServerError(503, "server_error", "Too many concurrent requests");
+    }
+    const store = this.pinnedStore!;
+    const started = Date.now();
+    const trace = this.startTrace(body, options.requestId, true, modelId, started);
+    let writer: SseStreamWriter | undefined;
+    let turn: PreparedPinnedTurn | undefined;
+    let turnSucceeded = false;
+
+    try {
+      turn = await this.preparePinnedTurn(
+        body,
+        norm,
+        tokenId,
+        modelId,
+        modelParams,
+        options.signal,
+      );
+      writer = SseStreamWriter.begin(res, modelId, { includeUsage: norm.includeUsage });
+      writer.writeRoleAssistant();
+
+      let lastError = "Failed to get valid output";
+      let prompt = turn.prompt;
+      let attemptImages = turn.images;
+      let lastUsage: TokenUsageSummary | undefined;
+      let didFallback = false;
+      let outputEmitted = false;
+      const maxAttempts = this.profile.maxRepairRetries + 1;
+      const mustBufferForValidation =
+        norm.responseFormat !== null ||
+        norm.toolChoice === "required" ||
+        typeof norm.toolChoice === "object";
+
+      for (let attempt = 0; attempt < maxAttempts; attempt++) {
+        trace?.beginAttempt(attempt, prompt, attemptImages);
+        let rawText = "";
+        let envelopeStreamed = "";
+        let plainForwarded = 0;
+        let plainPushed = false;
+        let nativeToolCalls: CompletionResult["nativeToolCalls"];
+        let sdkFinishReason: CompletionResult["finishReason"];
+        const stopFilter = new StopSequenceStreamFilter(norm.stops);
+
+        try {
+          const iter = turn.entry.session.streamCompletion({
+            prompt,
+            tools: norm.effectiveTools,
+            images: attemptImages,
+            modelId,
+            modelParams,
+            maxOutputTokens: norm.maxOutputTokens,
+            cwd: this.profile.stateDir,
+            apiKey: this.apiKey,
+            signal: options.signal,
+          });
+
+          let step = await iter.next();
+          while (!step.done) {
+            options.signal.throwIfAborted();
+            const delta = step.value.delta;
+            rawText += delta;
+            if (!mustBufferForValidation && !stopFilter.isStopped) {
+              if (norm.effectiveTools.length === 0) {
+                plainPushed = true;
+                const filtered = stopFilter.push(delta);
+                if (filtered.emit) {
+                  writer.writeContentDelta(filtered.emit);
+                  outputEmitted = true;
+                  plainForwarded += filtered.emit.length;
+                }
+              } else {
+                const scan = scanToolEnvelope(rawText);
+                if (scan.kind === "text") {
+                  const newPart = scan.text.slice(envelopeStreamed.length);
+                  if (newPart) {
+                    envelopeStreamed = scan.text;
+                    const filtered = stopFilter.push(newPart);
+                    if (filtered.emit) {
+                      writer.writeContentDelta(filtered.emit);
+                      outputEmitted = true;
+                    }
+                  }
+                } else if (scan.kind === "plain") {
+                  const newPart = rawText.slice(plainForwarded);
+                  if (newPart) {
+                    plainForwarded = rawText.length;
+                    const filtered = stopFilter.push(newPart);
+                    if (filtered.emit) {
+                      writer.writeContentDelta(filtered.emit);
+                      outputEmitted = true;
+                    }
+                  }
+                }
+              }
+            }
+            step = await iter.next();
+          }
+
+          if (step.value) {
+            if (step.value.text) {
+              rawText = step.value.text;
+            }
+            nativeToolCalls = step.value.nativeToolCalls;
+            lastUsage = step.value.usage ?? lastUsage;
+            sdkFinishReason = step.value.finishReason;
+          }
+        } catch (err) {
+          if (turn.isReused && !didFallback && !outputEmitted && !options.signal.aborted) {
+            didFallback = true;
+            this.log.warn("pinned session stream failed; falling back to fresh session", {
+              requestId: options.requestId,
+              tokenId,
+              error: err instanceof Error ? err.message : String(err),
+            });
+            turn.entry.inUse = false;
+            await store.invalidate(tokenId);
+            turn = await this.createFreshPinnedTurn(
+              body,
+              norm,
+              tokenId,
+              modelId,
+              modelParams,
+              options.signal,
+            );
+            prompt = turn.prompt;
+            attemptImages = turn.images;
+            attempt = -1;
+            continue;
+          }
+          throw err;
+        }
+
+        trace?.rawOutput(rawText);
+
+        // Plain no-tools path
+        if (norm.effectiveTools.length === 0) {
+          if (norm.responseFormat) {
+            const checked = validateResponseFormatOutput(rawText, norm.responseFormat);
+            if (!checked.ok) {
+              lastError = checked.error;
+              trace?.attemptError(lastError);
+              prompt = `Previous response failed validation: ${lastError}. ${responseFormatInstructions(norm.responseFormat)}`;
+              attemptImages = [];
+              continue;
+            }
+            const stopped = applyStopSequences(checked.text, norm.stops);
+            writer.writeContentDelta(stopped.text);
+            outputEmitted = true;
+            const finishReason = stopped.stopped ? "stop" : (sdkFinishReason ?? "stop");
+            recordPinnedTurnSuccess(turn.entry.state, {
+              assistantText: stopped.text,
+              issuedToolCallIds: [],
+              deliveredToolCallIds: turn.newToolCallIds,
+              systemPrompt: turn.systemPrompt,
+              toolsSignature: turn.toolsSignature,
+              responseFormatSignature: turn.responseFormatSignature,
+              hadTools: false,
+            });
+            store.touch(turn.entry);
+            turnSucceeded = true;
+            trace?.finish({ kind: "text", content: stopped.text, finish_reason: finishReason });
+            writer.finish(finishReason, toOpenAIChatUsage(lastUsage));
+            return;
+          }
+          const remaining = stopFilter.isStopped
+            ? ""
+            : plainPushed
+              ? stopFilter.flush()
+              : rawText.length > 0
+                ? applyStopSequences(rawText, norm.stops).text
+                : "";
+          if (remaining) {
+            writer.writeContentDelta(remaining);
+            outputEmitted = true;
+          }
+          const finalContent = applyStopSequences(rawText, norm.stops);
+          const finishReason =
+            stopFilter.isStopped || finalContent.stopped ? "stop" : (sdkFinishReason ?? "stop");
+          recordPinnedTurnSuccess(turn.entry.state, {
+            assistantText: finalContent.text,
+            issuedToolCallIds: [],
+            deliveredToolCallIds: turn.newToolCallIds,
+            systemPrompt: turn.systemPrompt,
+            toolsSignature: turn.toolsSignature,
+            responseFormatSignature: turn.responseFormatSignature,
+            hadTools: false,
+          });
+          store.touch(turn.entry);
+          turnSucceeded = true;
+          this.log.info("chat completion stream", {
+            requestId: options.requestId,
+            model: modelId,
+            durationMs: Date.now() - started,
+            kind: "text",
+            pinned: true,
+          });
+          trace?.finish({ kind: "text", content: finalContent.text, finish_reason: finishReason });
+          writer.finish(finishReason, toOpenAIChatUsage(lastUsage));
+          return;
+        }
+
+        // Tools-enabled path
+        const parsed = enforceToolChoice(
+          parseAttemptOutput({ text: rawText, nativeToolCalls }, norm.effectiveTools, {
+            allowTextToolFallback: plainForwarded === 0 && envelopeStreamed.length === 0,
+            parallelToolCalls: norm.parallelToolCalls,
+          }),
+          norm.toolChoice,
+        );
+        trace?.parsed(parsed);
+
+        if ("error" in parsed) {
+          if (plainForwarded > 0 || envelopeStreamed.length > 0) {
+            const tail = stopFilter.flush();
+            if (tail) {
+              writer.writeContentDelta(tail);
+              outputEmitted = true;
+            }
+            trace?.finish({ kind: "error", error: parsed.error });
+            writer.writeError(HTTP.apiError(parsed.error).body);
+            return;
+          }
+          lastError = parsed.error;
+          trace?.attemptError(lastError);
+          prompt = `Previous response failed validation: ${lastError}. Respond with a single valid JSON object matching the required format.`;
+          attemptImages = [];
+          continue;
+        }
+
+        if (parsed.kind === "text") {
+          let textOut = parsed.text;
+          if (norm.responseFormat) {
+            const checked = validateResponseFormatOutput(textOut, norm.responseFormat);
+            if (!checked.ok) {
+              lastError = checked.error;
+              trace?.attemptError(lastError);
+              prompt = `Previous response failed validation: ${lastError}. ${responseFormatInstructions(norm.responseFormat)}`;
+              attemptImages = [];
+              continue;
+            }
+            textOut = checked.text;
+          }
+          if (mustBufferForValidation) {
+            const stopped = applyStopSequences(textOut, norm.stops);
+            writer.writeContentDelta(stopped.text);
+            outputEmitted = true;
+            const finishReason = stopped.stopped ? "stop" : (sdkFinishReason ?? "stop");
+            recordPinnedTurnSuccess(turn.entry.state, {
+              assistantText: stopped.text,
+              issuedToolCallIds: [],
+              deliveredToolCallIds: turn.newToolCallIds,
+              systemPrompt: turn.systemPrompt,
+              toolsSignature: turn.toolsSignature,
+              responseFormatSignature: turn.responseFormatSignature,
+              hadTools: true,
+            });
+            store.touch(turn.entry);
+            turnSucceeded = true;
+            trace?.finish({ kind: "text", content: stopped.text, finish_reason: finishReason });
+            writer.finish(finishReason, toOpenAIChatUsage(lastUsage));
+            return;
+          }
+          if (!stopFilter.isStopped) {
+            if (plainForwarded === 0) {
+              const rest = textOut.slice(envelopeStreamed.length);
+              if (rest) {
+                const filtered = stopFilter.push(rest);
+                if (filtered.emit) {
+                  writer.writeContentDelta(filtered.emit);
+                  outputEmitted = true;
+                }
+              }
+            }
+            const tail = stopFilter.flush();
+            if (tail) {
+              writer.writeContentDelta(tail);
+              outputEmitted = true;
+            }
+          }
+          const finalContent = applyStopSequences(textOut, norm.stops);
+          const finishReason =
+            stopFilter.isStopped || finalContent.stopped ? "stop" : (sdkFinishReason ?? "stop");
+          recordPinnedTurnSuccess(turn.entry.state, {
+            assistantText: finalContent.text,
+            issuedToolCallIds: [],
+            deliveredToolCallIds: turn.newToolCallIds,
+            systemPrompt: turn.systemPrompt,
+            toolsSignature: turn.toolsSignature,
+            responseFormatSignature: turn.responseFormatSignature,
+            hadTools: true,
+          });
+          store.touch(turn.entry);
+          turnSucceeded = true;
+          this.log.info("chat completion stream", {
+            requestId: options.requestId,
+            model: modelId,
+            durationMs: Date.now() - started,
+            kind: "text",
+            pinned: true,
+          });
+          trace?.finish({ kind: "text", content: finalContent.text, finish_reason: finishReason });
+          writer.finish(finishReason, toOpenAIChatUsage(lastUsage));
+          return;
+        }
+
+        const textAlreadyStreamed = plainForwarded > 0 || envelopeStreamed.length > 0;
+        if (textAlreadyStreamed && !(nativeToolCalls && nativeToolCalls.length > 0)) {
+          const mixed = "Model output mixed plain text with a tool call";
+          trace?.finish({ kind: "error", error: mixed });
+          writer.writeError(HTTP.apiError(mixed).body);
+          return;
+        }
+        const items = parsedToolCallItems(parsed) ?? [];
+        const openAICalls = items.map((c) => toOpenAIToolCalls(c.name, c.arguments));
+        writer.writeToolCalls(openAICalls);
+        outputEmitted = true;
+        recordPinnedTurnSuccess(turn.entry.state, {
+          assistantText: null,
+          issuedToolCallIds: openAICalls.map((c) => c.id),
+          deliveredToolCallIds: turn.newToolCallIds,
+          systemPrompt: turn.systemPrompt,
+          toolsSignature: turn.toolsSignature,
+          responseFormatSignature: turn.responseFormatSignature,
+          hadTools: true,
+        });
+        store.touch(turn.entry);
+        turnSucceeded = true;
+        this.log.info("chat completion stream", {
+          requestId: options.requestId,
+          model: modelId,
+          durationMs: Date.now() - started,
+          kind: "tool",
+          pinned: true,
+        });
+        trace?.finish({ kind: "tool_calls", tool_calls: openAICalls, finish_reason: "tool_calls" });
+        writer.finish("tool_calls", toOpenAIChatUsage(lastUsage));
+        return;
+      }
+
+      trace?.finish({ kind: "error", error: lastError });
+      writer.writeError(HTTP.apiError(lastError).body);
+    } catch (err) {
+      trace?.finish({
+        kind: "error",
+        error: options.signal.aborted
+          ? "Request aborted"
+          : err instanceof Error
+            ? err.message
+            : String(err),
+      });
+      if (writer) {
+        if (options.signal.aborted) {
+          if (!res.destroyed && !res.writableEnded) {
+            writer.writeError(HTTP.timeout("Request timed out").body);
+          } else {
+            res.end();
+          }
+        } else {
+          writer.writeError(HTTP.apiError(err instanceof Error ? err.message : "SDK error").body);
+        }
+        return;
+      }
+      throw err;
+    } finally {
+      if (turn) {
+        turn.entry.inUse = false;
+        if (!turnSucceeded) {
+          await store.invalidate(tokenId);
+        }
+      }
       trace?.write();
       this.limiter.release();
     }

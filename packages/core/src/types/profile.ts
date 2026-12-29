@@ -22,6 +22,7 @@ export interface ProfileConfig {
   maxRepairRetries?: number;
   maxConcurrent?: number;
   poolSize?: number;
+  pinnedSessionTtlMs?: number;
   tokenDefaultExpiry?: TokenExpiryOption;
   stateDir?: string;
 }
@@ -55,6 +56,8 @@ export interface ResolvedProfile {
   maxRepairRetries: number;
   maxConcurrent: number;
   poolSize: number;
+  /** Idle TTL for per-token pinned sessions (milliseconds). */
+  pinnedSessionTtlMs: number;
   tokenDefaultExpiry: TokenExpiryOption;
   stateDir: string;
   configPath: string;

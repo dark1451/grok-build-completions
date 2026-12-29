@@ -14,6 +14,15 @@ export interface TokenRecord {
   createdAt: string;
   expiresAt: string | null;
   lastUsedAt: string | null;
+  pinSession?: boolean;
+}
+
+export interface CreateTokenOptions {
+  pinSession?: boolean;
+}
+
+export interface UpdateTokenOptions {
+  pinSession?: boolean;
 }
 
 const recordSchema = z.object({
@@ -24,6 +33,7 @@ const recordSchema = z.object({
   createdAt: z.string(),
   expiresAt: z.string().nullable(),
   lastUsedAt: z.string().nullable(),
+  pinSession: z.boolean().optional(),
 });
 
 const storeSchema = z.object({
@@ -55,7 +65,7 @@ export class TokenStore {
     this.data = this.readFromDisk();
   }
 
-  /** Re-read tokens.json so CLI create/revoke/rotate is visible to a running server. */
+  /** Re-read tokens.json so CLI create/update/revoke/rotate is visible to a running server. */
   reloadFromDisk(): void {
     if (!fs.existsSync(this.filePath)) {
       this.data = { tokens: [] };
@@ -77,6 +87,7 @@ export class TokenStore {
   }
 
   get(id: string): TokenRecord | undefined {
+    this.reloadFromDisk();
     return this.data.tokens.find((t) => t.id === id);
   }
 
@@ -84,7 +95,9 @@ export class TokenStore {
     profile: string,
     label: string | null,
     expires: TokenExpiryOption,
+    options?: CreateTokenOptions,
   ): { record: TokenRecord; plain: string } {
+    this.reloadFromDisk();
     const plain = generateTokenPlain();
     const exp = expiryToDate(expires);
     const record: TokenRecord = {
@@ -95,13 +108,35 @@ export class TokenStore {
       createdAt: new Date().toISOString(),
       expiresAt: exp ? exp.toISOString() : null,
       lastUsedAt: null,
+      ...(options?.pinSession ? { pinSession: true } : {}),
     };
     this.data.tokens.push(record);
     this.writeAtomic();
     return { record, plain };
   }
 
+  update(id: string, patch: UpdateTokenOptions): TokenRecord | undefined {
+    this.reloadFromDisk();
+    const idx = this.data.tokens.findIndex((t) => t.id === id);
+    if (idx === -1) {
+      return undefined;
+    }
+    const existing = this.data.tokens[idx];
+    const updated: TokenRecord = { ...existing };
+    if (patch.pinSession !== undefined) {
+      if (patch.pinSession) {
+        updated.pinSession = true;
+      } else {
+        delete updated.pinSession;
+      }
+    }
+    this.data.tokens[idx] = updated;
+    this.writeAtomic();
+    return updated;
+  }
+
   rotate(id: string): { record: TokenRecord; plain: string } | undefined {
+    this.reloadFromDisk();
     const idx = this.data.tokens.findIndex((t) => t.id === id);
     if (idx === -1) {
       return undefined;
@@ -119,6 +154,7 @@ export class TokenStore {
   }
 
   revoke(id: string): boolean {
+    this.reloadFromDisk();
     const before = this.data.tokens.length;
     this.data.tokens = this.data.tokens.filter((t) => t.id !== id);
     if (this.data.tokens.length === before) {
@@ -129,6 +165,7 @@ export class TokenStore {
   }
 
   pruneExpired(): number {
+    this.reloadFromDisk();
     const before = this.data.tokens.length;
     this.data.tokens = this.data.tokens.filter((t) => !isExpired(t.expiresAt));
     const removed = before - this.data.tokens.length;

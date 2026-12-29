@@ -8,6 +8,7 @@ export interface AuthSuccess {
   ok: true;
   tokenId: string;
   source: "override" | "store";
+  pinSession: boolean;
 }
 
 export interface AuthFailure {
@@ -38,7 +39,7 @@ export function authenticateRequest(
     if (!bearer || !timingSafeEqualString(bearer, override)) {
       return { ok: false, reason: "invalid" };
     }
-    return { ok: true, tokenId: "override", source: "override" };
+    return { ok: true, tokenId: "override", source: "override", pinSession: false };
   }
 
   if (!bearer) {
@@ -47,7 +48,12 @@ export function authenticateRequest(
 
   const match = store.findByPlainForProfile(profile.name, bearer);
   if (match) {
-    return { ok: true, tokenId: match.id, source: "store" };
+    return {
+      ok: true,
+      tokenId: match.id,
+      source: "store",
+      pinSession: match.pinSession === true,
+    };
   }
 
   const h = hashToken(bearer);

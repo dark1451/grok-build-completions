@@ -3,6 +3,7 @@ import type { AddressInfo } from "node:net";
 import type { SdkAdapter } from "../adapter/types.js";
 import { readApiKey } from "../config/load-config.js";
 import { isModelAllowed } from "../config/model-allowlist.js";
+import { ADMIN_SECRET_HEADER, verifyAdminSecret } from "../lifecycle/admin-control.js";
 import { ContentLogger } from "../logger/content-logger.js";
 import { JsonLogger } from "../logger/json-logger.js";
 import { HTTP, type OpenAIErrorBody, openAIError } from "../openai/errors.js";
@@ -12,6 +13,7 @@ import type { ResolvedProfile } from "../types/profile.js";
 import { type ChatCompletionRequest, ChatHandler, ServerError } from "./chat-handler.js";
 import { ConcurrencyLimiter } from "./concurrency.js";
 import { ModelsCache } from "./models-cache.js";
+import { PinnedSessionStore, type PinnedSessionStoreOptions } from "./pinned-session-store.js";
 import { ResponseSessionStore, type ResponseSessionStoreOptions } from "./response-store.js";
 import { type ResponsesCreateRequest, ResponsesHandler } from "./responses-handler.js";
 
@@ -28,6 +30,8 @@ export interface CreateServerOptions {
   adapter: SdkAdapter;
   tokenStore: TokenStore;
   responseStoreOptions?: ResponseSessionStoreOptions;
+  pinnedStoreOptions?: PinnedSessionStoreOptions;
+  adminSecret?: string;
 }
 
 export async function createHttpServer(options: CreateServerOptions): Promise<HttpServerHandle> {
@@ -48,9 +52,21 @@ export async function createHttpServer(options: CreateServerOptions): Promise<Ht
     log.info("content logging enabled", { file: contentLog.filePath });
   }
   const limiter = new ConcurrencyLimiter(profile.maxConcurrent);
-  const chat = new ChatHandler(profile, adapter, apiKey, log, contentLog, limiter);
+  const pinnedStore = new PinnedSessionStore({
+    ttlMs: profile.pinnedSessionTtlMs,
+    ...options.pinnedStoreOptions,
+  });
+  const chat = new ChatHandler(profile, adapter, apiKey, log, contentLog, limiter, pinnedStore);
   const responseStore = new ResponseSessionStore(options.responseStoreOptions);
-  const responses = new ResponsesHandler(profile, adapter, apiKey, log, responseStore, limiter);
+  const responses = new ResponsesHandler(
+    profile,
+    adapter,
+    apiKey,
+    log,
+    responseStore,
+    limiter,
+    pinnedStore,
+  );
 
   const server = http.createServer(async (req, res) => {
     const requestId = cryptoRandomId();
@@ -98,6 +114,24 @@ export async function createHttpServer(options: CreateServerOptions): Promise<Ht
         return;
       }
 
+      if (url.pathname === "/_gbc/sessions/reset") {
+        if (req.method !== "POST") {
+          sendJson(
+            res,
+            405,
+            HTTP.methodNotAllowed("Only POST is allowed for /_gbc/sessions/reset").body,
+          );
+          return;
+        }
+        await handleAdminSessionReset(req, res, {
+          adminSecret: options.adminSecret,
+          pinnedStore,
+          log,
+          requestId,
+        });
+        return;
+      }
+
       if (url.pathname === "/v1/chat/completions") {
         if (req.method !== "POST") {
           sendJson(
@@ -107,7 +141,7 @@ export async function createHttpServer(options: CreateServerOptions): Promise<Ht
           );
           return;
         }
-        await handleChat(req, res, { profile, tokenStore, chat, log, requestId });
+        await handleChat(req, res, { profile, tokenStore, chat, pinnedStore, log, requestId });
         return;
       }
 
@@ -116,7 +150,14 @@ export async function createHttpServer(options: CreateServerOptions): Promise<Ht
           sendJson(res, 405, HTTP.methodNotAllowed("Only POST is allowed for /v1/responses").body);
           return;
         }
-        await handleResponsesCreate(req, res, { profile, tokenStore, responses, log, requestId });
+        await handleResponsesCreate(req, res, {
+          profile,
+          tokenStore,
+          responses,
+          pinnedStore,
+          log,
+          requestId,
+        });
         return;
       }
 
@@ -175,7 +216,7 @@ export async function createHttpServer(options: CreateServerOptions): Promise<Ht
       await new Promise<void>((resolve, reject) => {
         server.close((e) => (e ? reject(e) : resolve()));
       });
-      await responseStore.closeAll();
+      await Promise.all([responseStore.closeAll(), pinnedStore.closeAll()]);
     },
   };
 }
@@ -307,6 +348,42 @@ async function handleModelById(
   }
 }
 
+async function handleAdminSessionReset(
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+  ctx: {
+    adminSecret: string | undefined;
+    pinnedStore: PinnedSessionStore;
+    log: JsonLogger;
+    requestId: string;
+  },
+): Promise<void> {
+  const headerVal = req.headers[ADMIN_SECRET_HEADER];
+  const provided = Array.isArray(headerVal) ? headerVal[0] : headerVal;
+  if (!verifyAdminSecret(ctx.adminSecret, provided)) {
+    ctx.log.warn("admin auth failed", { requestId: ctx.requestId });
+    sendJson(res, 401, HTTP.unauthorized("Invalid admin secret").body);
+    return;
+  }
+  const parsed = await parseJsonObjectBody(req, res);
+  if (!parsed) {
+    return;
+  }
+  const rawTokenId = parsed.tokenId;
+  if (rawTokenId !== undefined && typeof rawTokenId !== "string") {
+    sendJson(res, 400, HTTP.badRequest("tokenId must be a string", "tokenId").body);
+    return;
+  }
+  const tokenId = rawTokenId && rawTokenId.trim().length > 0 ? rawTokenId.trim() : undefined;
+  const reset = await ctx.pinnedStore.reset(tokenId);
+  ctx.log.info("pinned session reset", {
+    requestId: ctx.requestId,
+    tokenId: tokenId ?? "all",
+    reset,
+  });
+  sendJson(res, 200, { reset, tokenId: tokenId ?? null });
+}
+
 async function handleChat(
   req: http.IncomingMessage,
   res: http.ServerResponse,
@@ -314,6 +391,7 @@ async function handleChat(
     profile: ResolvedProfile;
     tokenStore: TokenStore;
     chat: ChatHandler;
+    pinnedStore: PinnedSessionStore;
     log: JsonLogger;
     requestId: string;
   },
@@ -322,6 +400,9 @@ async function handleChat(
   if (!auth.ok) {
     sendJson(res, 401, auth.body);
     return;
+  }
+  if (!auth.pinSession) {
+    await ctx.pinnedStore.invalidate(auth.tokenId);
   }
 
   const parsed = await parseJsonObjectBody(req, res);
@@ -345,13 +426,20 @@ async function handleChat(
       res.on("close", abortRequest);
       await ctx.chat.handleStream(
         body,
-        { requestId: ctx.requestId, signal: controller.signal },
+        {
+          requestId: ctx.requestId,
+          signal: controller.signal,
+          tokenId: auth.tokenId,
+          pinSession: auth.pinSession,
+        },
         res,
       );
     } else {
       const completion = await ctx.chat.handle(body, {
         requestId: ctx.requestId,
         signal: controller.signal,
+        tokenId: auth.tokenId,
+        pinSession: auth.pinSession,
       });
       sendJson(res, 200, completion);
     }
@@ -372,6 +460,7 @@ async function handleResponsesCreate(
     profile: ResolvedProfile;
     tokenStore: TokenStore;
     responses: ResponsesHandler;
+    pinnedStore: PinnedSessionStore;
     log: JsonLogger;
     requestId: string;
   },
@@ -380,6 +469,9 @@ async function handleResponsesCreate(
   if (!auth.ok) {
     sendJson(res, 401, auth.body);
     return;
+  }
+  if (!auth.pinSession) {
+    await ctx.pinnedStore.invalidate(auth.tokenId);
   }
 
   const parsed = await parseJsonObjectBody(req, res);
@@ -399,7 +491,12 @@ async function handleResponsesCreate(
       res.on("close", abortRequest);
       await ctx.responses.handleStream(
         body,
-        { requestId: ctx.requestId, signal: controller.signal, tokenId: auth.tokenId },
+        {
+          requestId: ctx.requestId,
+          signal: controller.signal,
+          tokenId: auth.tokenId,
+          pinSession: auth.pinSession,
+        },
         res,
       );
     } else {
@@ -407,6 +504,7 @@ async function handleResponsesCreate(
         requestId: ctx.requestId,
         signal: controller.signal,
         tokenId: auth.tokenId,
+        pinSession: auth.pinSession,
       });
       sendJson(res, 200, responseObj);
     }
@@ -535,7 +633,7 @@ function requireAuth(
   req: http.IncomingMessage,
   log: JsonLogger,
   requestId: string,
-): { ok: true; tokenId: string } | { ok: false; body: OpenAIErrorBody } {
+): { ok: true; tokenId: string; pinSession: boolean } | { ok: false; body: OpenAIErrorBody } {
   const bearer = parseBearerHeader(req.headers.authorization);
   const result = authenticateRequest(profile, tokenStore, bearer);
   if (!result.ok) {
@@ -544,7 +642,7 @@ function requireAuth(
     log.warn("auth failed", { requestId, reason: result.reason });
     return { ok: false, body: HTTP.unauthorized(message).body };
   }
-  return { ok: true, tokenId: result.tokenId };
+  return { ok: true, tokenId: result.tokenId, pinSession: result.pinSession };
 }
 
 function sendJson(res: http.ServerResponse, status: number, body: unknown): void {

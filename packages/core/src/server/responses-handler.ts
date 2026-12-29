@@ -17,6 +17,7 @@ import {
   normalizeNativeArguments,
   parametersSchemaFor,
 } from "../openai/native-tool-calls.js";
+import type { ChatMessage } from "../openai/prompt-builder.js";
 import {
   type NormalizedResponseFormat,
   normalizeResponseFormat,
@@ -34,6 +35,16 @@ import { toOpenAIResponsesUsage } from "../openai/usage.js";
 import type { ResolvedProfile } from "../types/profile.js";
 import { ServerError } from "./chat-handler.js";
 import { ConcurrencyLimiter } from "./concurrency.js";
+import {
+  buildPinnedTurnPrompt,
+  collectToolResultIds,
+  createInitialPinnedState,
+  extractSystemPrompt,
+  modelParamsSignature,
+  type PinnedSessionEntry,
+  type PinnedSessionStore,
+  recordPinnedTurnSuccess,
+} from "./pinned-session-store.js";
 import type {
   OpenAIResponseObject,
   ResponseOutputItem,
@@ -809,6 +820,112 @@ function makeFunctionCallItems(calls: ParsedToolCallItem[]): ResponseOutputItem[
   }));
 }
 
+function responsesInputToMessages(input: unknown, instructions: string | null): ChatMessage[] {
+  const messages: ChatMessage[] = [];
+  if (instructions) {
+    messages.push({ role: "system", content: instructions });
+  }
+  if (typeof input === "string") {
+    messages.push({ role: "user", content: input });
+    return messages;
+  }
+  if (!Array.isArray(input)) {
+    return messages;
+  }
+  for (const item of input) {
+    if (typeof item === "string") {
+      messages.push({ role: "user", content: item });
+      continue;
+    }
+    if (!isRecord(item)) {
+      continue;
+    }
+    if (item.type === "function_call_output") {
+      const callId = typeof item.call_id === "string" ? item.call_id : "";
+      const output =
+        typeof item.output === "string" ? item.output : JSON.stringify(item.output ?? "");
+      messages.push({
+        role: "tool",
+        tool_call_id: callId,
+        content: output,
+      });
+      continue;
+    }
+    if (item.type === "function_call") {
+      messages.push({
+        role: "assistant",
+        content: null,
+        tool_calls: [
+          {
+            id:
+              typeof item.call_id === "string"
+                ? item.call_id
+                : typeof item.id === "string"
+                  ? item.id
+                  : "",
+            type: "function",
+            function: { name: item.name, arguments: item.arguments },
+          },
+        ],
+      });
+      continue;
+    }
+    const role = typeof item.role === "string" ? item.role : "user";
+    messages.push({
+      role,
+      content: normalizeResponseMessageContent(item.content),
+    });
+  }
+  return messages;
+}
+
+function normalizeResponseMessageContent(content: unknown): unknown {
+  if (typeof content === "string") {
+    return content;
+  }
+  if (!Array.isArray(content)) {
+    return content;
+  }
+  return content.map((part) => {
+    if (!isRecord(part)) {
+      return part;
+    }
+    if (
+      (part.type === "input_text" || part.type === "output_text") &&
+      typeof part.text === "string"
+    ) {
+      return { type: "text", text: part.text };
+    }
+    if (part.type === "input_image" && typeof part.image_url === "string") {
+      return { type: "image_url", image_url: { url: part.image_url } };
+    }
+    return part;
+  });
+}
+
+function extractResponseOutcome(response: OpenAIResponseObject): {
+  assistantText: string | null;
+  issuedToolCallIds: string[];
+} {
+  const issuedToolCallIds: string[] = [];
+  const textParts: string[] = [];
+  for (const item of response.output) {
+    if (item.type === "function_call") {
+      issuedToolCallIds.push(item.call_id);
+    } else if (item.type === "message") {
+      for (const c of item.content) {
+        if (c.type === "output_text" && c.text) {
+          textParts.push(c.text);
+        }
+      }
+    }
+  }
+  return {
+    assistantText: issuedToolCallIds.length > 0 ? null : textParts.join(""),
+    issuedToolCallIds,
+  };
+}
+
 export class ResponsesHandler {
   private readonly limiter: ConcurrencyLimiter;
 
@@ -819,6 +936,7 @@ export class ResponsesHandler {
     private readonly log: JsonLogger,
     private readonly store: ResponseSessionStore,
     limiter?: ConcurrencyLimiter,
+    private readonly pinnedStore: PinnedSessionStore | null = null,
   ) {
     this.limiter = limiter ?? new ConcurrencyLimiter(profile.maxConcurrent);
   }
@@ -970,9 +1088,119 @@ export class ResponsesHandler {
     }
   }
 
+  private async preparePinnedResponsesTurn(
+    body: ResponsesCreateRequest,
+    norm: NormalizedResponsesRequest,
+    tokenId: string,
+    modelId: string,
+    modelParams: Record<string, unknown> | undefined,
+    signal: AbortSignal,
+  ): Promise<{
+    entry: PinnedSessionEntry;
+    isReused: boolean;
+    prompt: string;
+    images: ParsedImage[];
+    newToolCallIds: string[];
+    systemPrompt: string | null;
+    toolsSignature: string | null;
+    responseFormatSignature: string | null;
+  }> {
+    const store = this.pinnedStore!;
+    const paramsKey = modelParamsSignature(modelParams);
+    const messages = responsesInputToMessages(body.input, norm.instructions);
+    const existing = await store.getActive(tokenId);
+    if (existing && existing.modelId === modelId && existing.modelParamsKey === paramsKey) {
+      existing.inUse = true;
+      store.touch(existing);
+      const turn = buildPinnedTurnPrompt({
+        messages,
+        state: existing.state,
+        effectiveTools: norm.effectiveTools,
+        parallelToolCalls: norm.parallelToolCalls,
+        toolChoice: norm.toolChoice,
+        responseFormat: norm.responseFormat,
+      });
+      return {
+        entry: existing,
+        isReused: true,
+        prompt: turn.text,
+        images: turn.images,
+        newToolCallIds: turn.newToolCallIds,
+        systemPrompt: turn.systemPrompt,
+        toolsSignature: turn.toolsSignature,
+        responseFormatSignature: turn.responseFormatSignature,
+      };
+    }
+
+    if (existing) {
+      await store.invalidate(tokenId);
+    }
+
+    return this.createFreshPinnedResponsesTurn(body, norm, tokenId, modelId, modelParams, signal);
+  }
+
+  private async createFreshPinnedResponsesTurn(
+    body: ResponsesCreateRequest,
+    norm: NormalizedResponsesRequest,
+    tokenId: string,
+    modelId: string,
+    modelParams: Record<string, unknown> | undefined,
+    signal: AbortSignal,
+  ): Promise<{
+    entry: PinnedSessionEntry;
+    isReused: boolean;
+    prompt: string;
+    images: ParsedImage[];
+    newToolCallIds: string[];
+    systemPrompt: string | null;
+    toolsSignature: string | null;
+    responseFormatSignature: string | null;
+  }> {
+    const store = this.pinnedStore!;
+    const session = await this.adapter.createSession!({
+      modelId,
+      modelParams,
+      cwd: this.profile.stateDir,
+      apiKey: this.apiKey,
+      signal,
+    });
+    const messages = responsesInputToMessages(body.input, norm.instructions);
+    const prompt = buildTurnPrompt(
+      norm.inputText,
+      norm.instructions,
+      norm.effectiveTools,
+      norm.parallelToolCalls,
+      norm.toolChoice,
+      norm.responseFormat,
+      norm.sessionState,
+      null,
+    );
+    const entry: PinnedSessionEntry = {
+      tokenId,
+      session,
+      modelId,
+      modelParamsKey: modelParamsSignature(modelParams),
+      lastActiveAt: Date.now(),
+      inUse: true,
+      state: createInitialPinnedState(),
+    };
+    store.touch(entry);
+    await store.set(tokenId, entry);
+    return {
+      entry,
+      isReused: false,
+      prompt,
+      images: norm.images,
+      newToolCallIds: collectToolResultIds(messages),
+      systemPrompt: extractSystemPrompt(messages),
+      toolsSignature: norm.effectiveTools.length > 0 ? JSON.stringify(norm.effectiveTools) : null,
+      responseFormatSignature: norm.responseFormat ? JSON.stringify(norm.responseFormat) : null,
+    };
+  }
+
   async handle(
     body: ResponsesCreateRequest,
-    options: { requestId: string; signal: AbortSignal; tokenId?: string },
+    options: { requestId: string; signal: AbortSignal; tokenId?: string; pinSession?: boolean },
   ): Promise<OpenAIResponseObject> {
     const tokenId = options.tokenId ?? "default";
     const norm = validateResponsesRequest(body);
@@ -985,6 +1213,28 @@ export class ResponsesHandler {
       this.profile.modelMap,
     );
 
+    if (
+      !norm.previousResponseId &&
+      options.pinSession &&
+      this.pinnedStore &&
+      this.adapter.createSession
+    ) {
+      return this.pinnedStore.runSerialized(tokenId, options.signal, () =>
+        this.handleCore(body, norm, resolvedModelId, modelParams, tokenId, options, true),
+      );
+    }
+    return this.handleCore(body, norm, resolvedModelId, modelParams, tokenId, options, false);
+  }
+
+  private async handleCore(
+    body: ResponsesCreateRequest,
+    norm: NormalizedResponsesRequest,
+    resolvedModelId: string,
+    modelParams: Record<string, unknown> | undefined,
+    tokenId: string,
+    options: { requestId: string; signal: AbortSignal; tokenId?: string; pinSession?: boolean },
+    usePinned: boolean,
+  ): Promise<OpenAIResponseObject> {
     if (!this.limiter.tryAcquire()) {
       throw new ServerError(503, "server_error", "Too many concurrent requests");
     }
@@ -993,36 +1243,61 @@ export class ResponsesHandler {
     let continuedFromId: string | null = null;
     let transferred = false;
     let sessionTurnSent = false;
+    let pinnedTurn: Awaited<ReturnType<ResponsesHandler["preparePinnedResponsesTurn"]>> | null =
+      null;
+    let didPinnedFallback = false;
 
     try {
-      const resolved = await this.resolveSession(
-        body,
-        norm,
-        resolvedModelId,
-        modelParams,
-        tokenId,
-        options.signal,
-      );
-      session = resolved.session;
-      continuedFromId = resolved.continuedFromId;
-      const modelId = resolved.effectiveModelId;
+      let modelId: string;
+      let requestedModel: string;
+      let initialPrompt: string;
+      let attemptImages: ParsedImage[];
+
+      if (usePinned) {
+        pinnedTurn = await this.preparePinnedResponsesTurn(
+          body,
+          norm,
+          tokenId,
+          resolvedModelId,
+          modelParams,
+          options.signal,
+        );
+        session = pinnedTurn.entry.session;
+        modelId = resolvedModelId;
+        requestedModel = body.model ?? this.profile.model;
+        initialPrompt = pinnedTurn.prompt;
+        attemptImages = pinnedTurn.images;
+      } else {
+        const resolved = await this.resolveSession(
+          body,
+          norm,
+          resolvedModelId,
+          modelParams,
+          tokenId,
+          options.signal,
+        );
+        session = resolved.session;
+        continuedFromId = resolved.continuedFromId;
+        modelId = resolved.effectiveModelId;
+        requestedModel = resolved.requestedModel;
+        initialPrompt = buildTurnPrompt(
+          norm.inputText,
+          norm.instructions,
+          norm.effectiveTools,
+          norm.parallelToolCalls,
+          norm.toolChoice,
+          norm.responseFormat,
+          norm.sessionState,
+          resolved.prevState,
+        );
+        attemptImages = norm.images;
+      }
 
       const started = Date.now();
       const responseId = `resp_${crypto.randomBytes(12).toString("hex")}`;
       const createdAt = Math.floor(Date.now() / 1000);
 
-      const initialPrompt = buildTurnPrompt(
-        norm.inputText,
-        norm.instructions,
-        norm.effectiveTools,
-        norm.parallelToolCalls,
-        norm.toolChoice,
-        norm.responseFormat,
-        norm.sessionState,
-        resolved.prevState,
-      );
       let prompt = initialPrompt;
-      let attemptImages = norm.images;
       let lastError = "Failed to get valid output";
       let lastUsage: TokenUsageSummary | undefined;
       const maxAttempts = this.profile.maxRepairRetries + 1;
@@ -1032,17 +1307,46 @@ export class ResponsesHandler {
         if (session) {
           sessionTurnSent = true;
         }
-        const result = await this.runComplete(session, {
-          prompt,
-          tools: norm.effectiveTools,
-          images: attemptImages,
-          modelId,
-          modelParams,
-          maxOutputTokens: norm.maxOutputTokens,
-          cwd: this.profile.stateDir,
-          apiKey: this.apiKey,
-          signal: options.signal,
-        });
+        let result: CompletionResult;
+        try {
+          result = await this.runComplete(session, {
+            prompt,
+            tools: norm.effectiveTools,
+            images: attemptImages,
+            modelId,
+            modelParams,
+            maxOutputTokens: norm.maxOutputTokens,
+            cwd: this.profile.stateDir,
+            apiKey: this.apiKey,
+            signal: options.signal,
+          });
+        } catch (err) {
+          if (pinnedTurn && pinnedTurn.isReused && !didPinnedFallback && !options.signal.aborted) {
+            didPinnedFallback = true;
+            this.log.warn("pinned session failed on /v1/responses; falling back to fresh session", {
+              requestId: options.requestId,
+              tokenId,
+              error: err instanceof Error ? err.message : String(err),
+            });
+            pinnedTurn.entry.inUse = false;
+            await this.pinnedStore!.invalidate(tokenId);
+            pinnedTurn = await this.createFreshPinnedResponsesTurn(
+              body,
+              norm,
+              tokenId,
+              resolvedModelId,
+              modelParams,
+              options.signal,
+            );
+            session = pinnedTurn.entry.session;
+            initialPrompt = pinnedTurn.prompt;
+            prompt = initialPrompt;
+            attemptImages = pinnedTurn.images;
+            attempt = -1;
+            continue;
+          }
+          throw err;
+        }
         lastUsage = result.usage ?? lastUsage;
         const isIncomplete = result.finishReason === "length";
 
@@ -1079,15 +1383,17 @@ export class ResponsesHandler {
             lastUsage,
             isIncomplete,
           );
-          await this.commitSession(
+          await this.commitMaybePinnedSession(
             resp,
             session,
             continuedFromId,
             modelId,
-            resolved.requestedModel,
+            requestedModel,
             tokenId,
             norm.sessionState,
             norm.store,
+            pinnedTurn,
+            norm.effectiveTools.length > 0,
           );
           transferred = true;
           this.log.info("responses create", {
@@ -1143,15 +1449,17 @@ export class ResponsesHandler {
             lastUsage,
             isIncomplete,
           );
-          await this.commitSession(
+          await this.commitMaybePinnedSession(
             resp,
             session,
             continuedFromId,
             modelId,
-            resolved.requestedModel,
+            requestedModel,
             tokenId,
             norm.sessionState,
             norm.store,
+            pinnedTurn,
+            norm.effectiveTools.length > 0,
           );
           transferred = true;
           return resp;
@@ -1167,15 +1475,17 @@ export class ResponsesHandler {
           lastUsage,
           false,
         );
-        await this.commitSession(
+        await this.commitMaybePinnedSession(
           resp,
           session,
           continuedFromId,
           modelId,
-          resolved.requestedModel,
+          requestedModel,
           tokenId,
           norm.sessionState,
           norm.store,
+          pinnedTurn,
+          norm.effectiveTools.length > 0,
         );
         transferred = true;
         return resp;
@@ -1183,7 +1493,12 @@ export class ResponsesHandler {
 
       throw new ServerError(502, "api_error", lastError);
     } finally {
-      if (!transferred) {
+      if (pinnedTurn) {
+        pinnedTurn.entry.inUse = false;
+        if (!transferred) {
+          await this.pinnedStore!.invalidate(tokenId);
+        }
+      } else if (!transferred) {
         await this.cleanupFailedSession(session, continuedFromId, sessionTurnSent);
       }
       this.limiter.release();
@@ -1192,7 +1507,7 @@ export class ResponsesHandler {
 
   async handleStream(
     body: ResponsesCreateRequest,
-    options: { requestId: string; signal: AbortSignal; tokenId?: string },
+    options: { requestId: string; signal: AbortSignal; tokenId?: string; pinSession?: boolean },
     res: ServerResponse,
   ): Promise<void> {
     const tokenId = options.tokenId ?? "default";
@@ -1206,6 +1521,48 @@ export class ResponsesHandler {
       this.profile.modelMap,
     );
 
+    if (
+      !norm.previousResponseId &&
+      options.pinSession &&
+      this.pinnedStore &&
+      this.adapter.createSession
+    ) {
+      await this.pinnedStore.runSerialized(tokenId, options.signal, () =>
+        this.handleStreamCore(
+          body,
+          norm,
+          resolvedModelId,
+          modelParams,
+          tokenId,
+          options,
+          res,
+          true,
+        ),
+      );
+      return;
+    }
+    await this.handleStreamCore(
+      body,
+      norm,
+      resolvedModelId,
+      modelParams,
+      tokenId,
+      options,
+      res,
+      false,
+    );
+  }
+
+  private async handleStreamCore(
+    body: ResponsesCreateRequest,
+    norm: NormalizedResponsesRequest,
+    resolvedModelId: string,
+    modelParams: Record<string, unknown> | undefined,
+    tokenId: string,
+    options: { requestId: string; signal: AbortSignal; tokenId?: string; pinSession?: boolean },
+    res: ServerResponse,
+    usePinned: boolean,
+  ): Promise<void> {
     if (!this.limiter.tryAcquire()) {
       throw new ServerError(503, "server_error", "Too many concurrent requests");
     }
@@ -1216,19 +1573,55 @@ export class ResponsesHandler {
     let baseResp: OpenAIResponseObject | undefined;
     let transferred = false;
     let sessionTurnSent = false;
+    let pinnedTurn: Awaited<ReturnType<ResponsesHandler["preparePinnedResponsesTurn"]>> | null =
+      null;
+    let didPinnedFallback = false;
 
     try {
-      const resolved = await this.resolveSession(
-        body,
-        norm,
-        resolvedModelId,
-        modelParams,
-        tokenId,
-        options.signal,
-      );
-      session = resolved.session;
-      continuedFromId = resolved.continuedFromId;
-      const modelId = resolved.effectiveModelId;
+      let modelId: string;
+      let requestedModel: string;
+      let initialPrompt: string;
+      let attemptImages: ParsedImage[];
+
+      if (usePinned) {
+        pinnedTurn = await this.preparePinnedResponsesTurn(
+          body,
+          norm,
+          tokenId,
+          resolvedModelId,
+          modelParams,
+          options.signal,
+        );
+        session = pinnedTurn.entry.session;
+        modelId = resolvedModelId;
+        requestedModel = body.model ?? this.profile.model;
+        initialPrompt = pinnedTurn.prompt;
+        attemptImages = pinnedTurn.images;
+      } else {
+        const resolved = await this.resolveSession(
+          body,
+          norm,
+          resolvedModelId,
+          modelParams,
+          tokenId,
+          options.signal,
+        );
+        session = resolved.session;
+        continuedFromId = resolved.continuedFromId;
+        modelId = resolved.effectiveModelId;
+        requestedModel = resolved.requestedModel;
+        initialPrompt = buildTurnPrompt(
+          norm.inputText,
+          norm.instructions,
+          norm.effectiveTools,
+          norm.parallelToolCalls,
+          norm.toolChoice,
+          norm.responseFormat,
+          norm.sessionState,
+          resolved.prevState,
+        );
+        attemptImages = norm.images;
+      }
 
       const responseId = `resp_${crypto.randomBytes(12).toString("hex")}`;
       const createdAt = Math.floor(Date.now() / 1000);
@@ -1238,18 +1631,7 @@ export class ResponsesHandler {
       writer.emit("response.created", { response: baseResp });
       writer.emit("response.in_progress", { response: baseResp });
 
-      const initialPrompt = buildTurnPrompt(
-        norm.inputText,
-        norm.instructions,
-        norm.effectiveTools,
-        norm.parallelToolCalls,
-        norm.toolChoice,
-        norm.responseFormat,
-        norm.sessionState,
-        resolved.prevState,
-      );
       let prompt = initialPrompt;
-      let attemptImages = norm.images;
       let lastError = "Failed to get valid output";
       let lastUsage: TokenUsageSummary | undefined;
       const maxAttempts = this.profile.maxRepairRetries + 1;
@@ -1305,57 +1687,94 @@ export class ResponsesHandler {
         if (session) {
           sessionTurnSent = true;
         }
-        const iter = this.runStream(session, {
-          prompt,
-          tools: norm.effectiveTools,
-          images: attemptImages,
-          modelId,
-          modelParams,
-          maxOutputTokens: norm.maxOutputTokens,
-          cwd: this.profile.stateDir,
-          apiKey: this.apiKey,
-          signal: options.signal,
-        });
-
-        let iterDone = false;
-        let finalStepValue: CompletionResult | undefined;
         try {
-          let step = await iter.next();
-          while (!step.done) {
-            options.signal.throwIfAborted();
-            const delta = step.value.delta;
-            rawText += delta;
-            if (!mustBuffer) {
-              const scan = scanToolEnvelope(rawText);
-              if (scan.kind === "text") {
-                const newPart = scan.text.slice(envelopeStreamed.length);
-                if (newPart) {
-                  envelopeStreamed = scan.text;
-                  emitTextDelta(newPart);
-                }
-              } else if (scan.kind === "plain") {
-                const newPart = rawText.slice(plainForwarded);
-                if (newPart) {
-                  plainForwarded = rawText.length;
-                  emitTextDelta(newPart);
+          const iter = this.runStream(session, {
+            prompt,
+            tools: norm.effectiveTools,
+            images: attemptImages,
+            modelId,
+            modelParams,
+            maxOutputTokens: norm.maxOutputTokens,
+            cwd: this.profile.stateDir,
+            apiKey: this.apiKey,
+            signal: options.signal,
+          });
+
+          let iterDone = false;
+          let finalStepValue: CompletionResult | undefined;
+          try {
+            let step = await iter.next();
+            while (!step.done) {
+              options.signal.throwIfAborted();
+              const delta = step.value.delta;
+              rawText += delta;
+              if (!mustBuffer) {
+                const scan = scanToolEnvelope(rawText);
+                if (scan.kind === "text") {
+                  const newPart = scan.text.slice(envelopeStreamed.length);
+                  if (newPart) {
+                    envelopeStreamed = scan.text;
+                    emitTextDelta(newPart);
+                  }
+                } else if (scan.kind === "plain") {
+                  const newPart = rawText.slice(plainForwarded);
+                  if (newPart) {
+                    plainForwarded = rawText.length;
+                    emitTextDelta(newPart);
+                  }
                 }
               }
+              step = await iter.next();
             }
-            step = await iter.next();
+            iterDone = true;
+            finalStepValue = step.value;
+          } finally {
+            if (!iterDone) {
+              await iter.return?.(undefined as never).catch(() => undefined);
+            }
           }
-          iterDone = true;
-          finalStepValue = step.value;
-        } finally {
-          if (!iterDone) {
-            await iter.return?.(undefined as never).catch(() => undefined);
-          }
-        }
 
-        if (finalStepValue) {
-          if (finalStepValue.text) rawText = finalStepValue.text;
-          nativeToolCalls = finalStepValue.nativeToolCalls;
-          lastUsage = finalStepValue.usage ?? lastUsage;
-          sdkFinishReason = finalStepValue.finishReason;
+          if (finalStepValue) {
+            if (finalStepValue.text) rawText = finalStepValue.text;
+            nativeToolCalls = finalStepValue.nativeToolCalls;
+            lastUsage = finalStepValue.usage ?? lastUsage;
+            sdkFinishReason = finalStepValue.finishReason;
+          }
+        } catch (err) {
+          if (
+            pinnedTurn &&
+            pinnedTurn.isReused &&
+            !didPinnedFallback &&
+            !msgStarted &&
+            !options.signal.aborted
+          ) {
+            didPinnedFallback = true;
+            this.log.warn(
+              "pinned session stream failed on /v1/responses; falling back to fresh session",
+              {
+                requestId: options.requestId,
+                tokenId,
+                error: err instanceof Error ? err.message : String(err),
+              },
+            );
+            pinnedTurn.entry.inUse = false;
+            await this.pinnedStore!.invalidate(tokenId);
+            pinnedTurn = await this.createFreshPinnedResponsesTurn(
+              body,
+              norm,
+              tokenId,
+              resolvedModelId,
+              modelParams,
+              options.signal,
+            );
+            session = pinnedTurn.entry.session;
+            initialPrompt = pinnedTurn.prompt;
+            prompt = initialPrompt;
+            attemptImages = pinnedTurn.images;
+            attempt = -1;
+            continue;
+          }
+          throw err;
         }
         const isIncomplete = sdkFinishReason === "length";
 
@@ -1401,7 +1820,7 @@ export class ResponsesHandler {
             session,
             continuedFromId,
             modelId,
-            resolved.requestedModel,
+            requestedModel,
             tokenId,
             norm.sessionState,
             norm.store,
@@ -1547,7 +1966,7 @@ export class ResponsesHandler {
           session,
           continuedFromId,
           modelId,
-          resolved.requestedModel,
+          requestedModel,
           tokenId,
           norm.sessionState,
           norm.store,
@@ -1580,7 +1999,12 @@ export class ResponsesHandler {
       }
       throw err;
     } finally {
-      if (!transferred) {
+      if (pinnedTurn) {
+        pinnedTurn.entry.inUse = false;
+        if (!transferred) {
+          await this.pinnedStore!.invalidate(tokenId);
+        }
+      } else if (!transferred) {
         await this.cleanupFailedSession(session, continuedFromId, sessionTurnSent);
       }
       this.limiter.release();
@@ -1617,6 +2041,47 @@ export class ResponsesHandler {
       output,
       usage: toOpenAIResponsesUsage(usage),
     };
+  }
+
+  private async commitMaybePinnedSession(
+    response: OpenAIResponseObject,
+    session: SdkSession | null,
+    continuedFromId: string | null,
+    modelId: string,
+    requestedModel: string,
+    ownerTokenId: string,
+    sessionState: SessionPromptState,
+    shouldStore: boolean,
+    pinnedTurn: Awaited<ReturnType<ResponsesHandler["preparePinnedResponsesTurn"]>> | null,
+    hadTools: boolean,
+  ): Promise<void> {
+    if (pinnedTurn && this.pinnedStore) {
+      const outcome = extractResponseOutcome(response);
+      recordPinnedTurnSuccess(pinnedTurn.entry.state, {
+        assistantText: outcome.assistantText,
+        issuedToolCallIds: outcome.issuedToolCallIds,
+        deliveredToolCallIds: pinnedTurn.newToolCallIds,
+        systemPrompt: pinnedTurn.systemPrompt,
+        toolsSignature: pinnedTurn.toolsSignature,
+        responseFormatSignature: pinnedTurn.responseFormatSignature,
+        hadTools,
+      });
+      this.pinnedStore.touch(pinnedTurn.entry);
+      if (shouldStore) {
+        await this.store.save(response, null, modelId, requestedModel, ownerTokenId, sessionState);
+      }
+      return;
+    }
+    await this.commitSession(
+      response,
+      session,
+      continuedFromId,
+      modelId,
+      requestedModel,
+      ownerTokenId,
+      sessionState,
+      shouldStore,
+    );
   }
 
   private async commitSession(

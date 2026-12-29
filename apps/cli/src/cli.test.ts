@@ -130,3 +130,66 @@ describe("gbc start --allowed-models", () => {
     }
   });
 });
+
+describe("gbc token pin-session and session reset", () => {
+  it("creates a pinned token and toggles pin-session with token update", async () => {
+    const { configPath } = tempConfig({ port: 47831 });
+    const created = await runCli([
+      "token",
+      "create",
+      "--label",
+      "client-a",
+      "--pin-session",
+      "--config",
+      configPath,
+    ]);
+    expect(created.code).toBe(0);
+    expect(created.stdout).toContain("Pin session: on");
+    const idLine = created.stdout.split(/\r?\n/).find((l) => l.startsWith("Token id: ")) ?? "";
+    const tokenId = idLine.slice("Token id: ".length).trim();
+    expect(tokenId.length).toBeGreaterThan(0);
+
+    const list1 = await runCli(["token", "list", "--config", configPath]);
+    expect(list1.code).toBe(0);
+    expect(list1.stdout).toContain(`${tokenId}\t`);
+    expect(list1.stdout).toContain("\tpinned");
+
+    const updOff = await runCli([
+      "token",
+      "update",
+      tokenId,
+      "--no-pin-session",
+      "--config",
+      configPath,
+    ]);
+    expect(updOff.code).toBe(0);
+    expect(updOff.stdout).toContain("pin-session=off");
+
+    const list2 = await runCli(["token", "list", "--config", configPath]);
+    expect(list2.code).toBe(0);
+    expect(list2.stdout).not.toContain("\tpinned");
+
+    const updOn = await runCli([
+      "token",
+      "update",
+      tokenId,
+      "--pin-session",
+      "--config",
+      configPath,
+    ]);
+    expect(updOn.code).toBe(0);
+    expect(updOn.stdout).toContain("pin-session=on");
+
+    // Reject update without flag
+    const updMissing = await runCli(["token", "update", tokenId, "--config", configPath]);
+    expect(updMissing.code).toBe(1);
+    expect(updMissing.stderr).toContain("Specify --pin-session or --no-pin-session");
+  });
+
+  it("handles gbc session reset cleanly when no server is running", async () => {
+    const { configPath } = tempConfig({ port: 47831 });
+    const res = await runCli(["session", "reset", "--config", configPath]);
+    expect(res.code).toBe(0);
+    expect(res.stdout).toContain("No running gbc server found");
+  });
+});

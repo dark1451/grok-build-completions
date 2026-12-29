@@ -74,6 +74,25 @@ describe("TokenStore", () => {
       original.record.id,
     );
   });
+  it("persists pinSession on create and toggles via update across processes", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gbc-tok-"));
+    dirs.push(dir);
+    const server = new TokenStore(dir);
+    const created = server.create("default", "pinned", "12m", { pinSession: true });
+    expect(created.record.pinSession).toBe(true);
+    expect(server.findByPlainForProfile("default", created.plain)?.pinSession).toBe(true);
+
+    const cli = new TokenStore(dir);
+    const disabled = cli.update(created.record.id, { pinSession: false });
+    expect(disabled?.pinSession).toBeUndefined();
+    expect(server.findByPlainForProfile("default", created.plain)?.pinSession).toBeUndefined();
+
+    const enabled = cli.update(created.record.id, { pinSession: true });
+    expect(enabled?.pinSession).toBe(true);
+    expect(server.findByPlainForProfile("default", created.plain)?.pinSession).toBe(true);
+    expect(cli.update("nonexistent", { pinSession: true })).toBeUndefined();
+  });
+
   it("compares hashes in constant time", () => {
     const a = hashToken("a");
     const b = hashToken("b");

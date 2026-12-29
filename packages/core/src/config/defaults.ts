@@ -5,6 +5,8 @@ import type { AppConfigFile, ProfileConfig, ResolvedProfile } from "../types/pro
 
 export const BUILTIN_DEFAULT_PROFILE = "default";
 
+export const DEFAULT_PINNED_SESSION_TTL_MS = 30 * 60 * 1000;
+
 export const DEFAULT_PROFILE_VALUES: Required<
   Pick<
     ProfileConfig,
@@ -19,6 +21,7 @@ export const DEFAULT_PROFILE_VALUES: Required<
     | "maxRepairRetries"
     | "maxConcurrent"
     | "poolSize"
+    | "pinnedSessionTtlMs"
     | "tokenDefaultExpiry"
   >
 > = {
@@ -33,6 +36,7 @@ export const DEFAULT_PROFILE_VALUES: Required<
   maxRepairRetries: 1,
   maxConcurrent: 2,
   poolSize: 0,
+  pinnedSessionTtlMs: DEFAULT_PINNED_SESSION_TTL_MS,
   tokenDefaultExpiry: "12m",
 };
 
@@ -77,6 +81,7 @@ export function resolveProfile(
     maxRepairRetries: p.maxRepairRetries ?? DEFAULT_PROFILE_VALUES.maxRepairRetries,
     maxConcurrent: p.maxConcurrent ?? DEFAULT_PROFILE_VALUES.maxConcurrent,
     poolSize: p.poolSize ?? DEFAULT_PROFILE_VALUES.poolSize,
+    pinnedSessionTtlMs: p.pinnedSessionTtlMs ?? DEFAULT_PROFILE_VALUES.pinnedSessionTtlMs,
     tokenDefaultExpiry: p.tokenDefaultExpiry ?? DEFAULT_PROFILE_VALUES.tokenDefaultExpiry,
     stateDir,
     configPath,
