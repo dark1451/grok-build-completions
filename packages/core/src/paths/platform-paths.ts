@@ -19,7 +19,8 @@ export function getDataDir(): string {
     return path.join(os.homedir(), ".config", APP_DIR_NAME);
   }
   const xdg = process.env.XDG_CONFIG_HOME;
-  if (xdg) {
+  // XDG Base Directory: relative paths are invalid and must be ignored.
+  if (xdg && path.isAbsolute(xdg)) {
     return path.join(xdg, APP_DIR_NAME);
   }
   return path.join(os.homedir(), ".config", APP_DIR_NAME);
@@ -50,10 +51,6 @@ export function getLockPath(dataDir: string, profile: string): string {
 
 export function defaultStateDir(dataDir: string, profile: string): string {
   return path.join(dataDir, "state", profile);
-}
-
-export function getCursorProjectsDir(): string {
-  return path.join(os.homedir(), ".cursor", "projects");
 }
 
 export function isLoopbackHost(host: string): boolean {

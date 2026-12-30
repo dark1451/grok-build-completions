@@ -1,11 +1,12 @@
 # grok-build-completions (`gbc`)
 
 Grok Build Agents SDK(`@cursor/sdk`)를 **OpenAI 호환 HTTP API**로 노출하는 로컬 중계 CLI입니다.  
-기본 주소: `http://127.0.0.1:47831/v1` (수동 실행, Windows·macOS).
+기본 주소: `http://127.0.0.1:47831/v1` (수동 실행, Windows·macOS·Linux).
 
 ## 요구 사항
 
 - Node **24.11.0** 이상 (Active LTS, Node 24 전용)
+- 운영 체제: Windows, macOS, Linux
 - Grok Build API 키: [Cursor/Grok Build 대시보드](https://cursor.com)에서 발급 후 **환경 변수**에만 등록 (`GROK_BUILD_API_KEY`)
 - 이 프로그램이 발급하는 **접근 토큰** (OpenAI 호환 클라이언트용, API 키와 별개)
 
@@ -33,7 +34,7 @@ node apps/cli/dist/cli.js --help
 # Windows (새 터미널 필요)
 setx GROK_BUILD_API_KEY "여기에_키"
 
-# macOS zsh 예시
+# macOS·Linux (bash, zsh) 예시
 export GROK_BUILD_API_KEY="여기에_키"
 ```
 
@@ -111,6 +112,9 @@ curl -sS http://127.0.0.1:47831/v1/chat/completions \
 
 - Windows: `%APPDATA%\grok-build-completions\config.json`
 - macOS: `~/.config/grok-build-completions/config.json`
+- Linux: `~/.config/grok-build-completions/config.json`. `XDG_CONFIG_HOME`이 절대 경로이면 `$XDG_CONFIG_HOME/grok-build-completions/config.json`을 사용합니다. 비어 있거나 상대 경로이면 무시하고 기본 경로를 사용합니다.
+
+Linux의 같은 폴더에 접근 토큰(`tokens.json`), 잠금 파일(`run/`), 프로필 상태(`state/<profile>/`)도 저장합니다.
 
 MVP는 `default` 프로필만 사용합니다. 호스트·포트 등은 `gbc start --host`, `--port` 등으로 덮어쓸 수 있습니다.
 
@@ -225,6 +229,39 @@ gbc session reset
 
 고정 세션은 대화가 하나의 에이전트 맥락에 계속 쌓이므로, 오래 사용하면 응답이 느려지거나 이전 작업 맥락이 섞일 수 있습니다. 작업이 크게 바뀔 때는 `gbc session reset`으로 초기화하거나 `pinnedSessionTtlMs`를 짧게 조정하세요.
 
+## Linux 사용자 서비스 (선택)
+
+이 프로그램은 자동 실행을 등록하지 않습니다. Linux에서 로그인 시 자동으로 실행하려면 `systemd --user` 서비스를 직접 만들 수 있습니다.
+
+1. `~/.config/gbc.env` 파일을 만들고 `GROK_BUILD_API_KEY=여기에_키`를 한 줄로 적은 뒤 `chmod 600 ~/.config/gbc.env`로 권한을 제한합니다.
+2. `~/.config/systemd/user/gbc.service` 파일을 만듭니다. `command -v node`와 `command -v gbc`로 확인한 절대 경로로 `ExecStart`를 바꿉니다. 절대 경로인 `XDG_CONFIG_HOME`을 사용한다면 같은 값을 `[Service]`에 `Environment="XDG_CONFIG_HOME=/absolute/path"`로 지정합니다.
+
+```ini
+[Unit]
+Description=grok-build-completions (gbc)
+After=network.target
+
+[Service]
+Type=simple
+EnvironmentFile=%h/.config/gbc.env
+Environment="PATH=/usr/local/bin:/usr/bin:/bin"
+ExecStart=/absolute/path/to/node /absolute/path/to/gbc start
+Restart=on-failure
+
+[Install]
+WantedBy=default.target
+```
+
+3. 서비스를 활성화하고 상태를 확인합니다.
+
+```bash
+systemctl --user daemon-reload
+systemctl --user enable --now gbc.service
+systemctl --user status gbc.service
+```
+
+끄려면 `systemctl --user disable --now gbc.service`를 실행합니다.
+
 ## 개발
 
 ```bash
@@ -241,7 +278,7 @@ pnpm pack:smoke   # tarball 글로벌 설치 후 gbc --help / --version
 버전은 **`apps/cli/package.json`의 `version`** 만 올립니다. main에 머지되면 CI가 통과한 뒤 [`.github/workflows/publish-npm.yml`](.github/workflows/publish-npm.yml)이 실행되며, **해당 버전이 npm에 아직 없을 때만** 게시합니다. 버전을 올리지 않은 머지는 npm에 영향이 없습니다.
 
 1. `apps/cli/package.json`에서 semver 버전을 올립니다 (현재 0.x)
-2. PR 머지 → `main` push → **CI** (lint, typecheck, Windows 테스트, build, pack 검사) 성공
+2. PR 머지 → `main` push → **CI** (lint, typecheck, Windows·Linux 테스트, build, pack 검사) 성공
 3. **Publish npm** 워크플로가 같은 커밋에 대해 pack 스모크(`pack:smoke`) 후 `npm-publish` 환경 승인을 거쳐 게시
 4. 성공 시 `v<version>` 태그와 GitHub Release 생성
 
