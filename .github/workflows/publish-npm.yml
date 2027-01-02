@@ -133,7 +133,7 @@ jobs:
         with:
           ref: ${{ needs.gate.outputs.sha }}
 
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@v6
         with:
           version: 12.30.1
 
@@ -161,7 +161,7 @@ jobs:
         with:
           ref: ${{ needs.gate.outputs.sha }}
 
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@v6
         with:
           version: 12.30.1
 
